@@ -7,6 +7,7 @@ import { createObservedTrades } from '../server/observed-trades.js'
 import { createObservedPositions } from '../server/observed-positions.js'
 import { createMonitorSamplerStore, createMonitorWatchlists } from '../server/monitor-watchlists.js'
 import { createCopySignals } from '../server/copy-signals.js'
+import { createCloseMailStore } from '../server/close-mail-store.js'
 
 export function createLocalOrderDb(filename) {
   const database = new DatabaseSync(filename)
@@ -17,6 +18,15 @@ export function createLocalOrderDb(filename) {
   database.exec('BEGIN IMMEDIATE')
   try {
     database.exec(schema)
+    if (database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='smart_money_bridge_pairings'").get()) {
+      database.exec(`UPDATE monitor_watchlists AS w
+        SET portfolio_ids = (
+          SELECT json_group_array(value ORDER BY CAST(key AS INTEGER))
+          FROM json_each(w.portfolio_ids) WHERE value NOT GLOB 'smart:*'
+        )
+        WHERE EXISTS (SELECT 1 FROM json_each(w.portfolio_ids) WHERE value GLOB 'smart:*');
+        DROP TABLE smart_money_bridge_pairings;`)
+    }
     if (database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='bound_accounts'").get()) {
       database.exec(`INSERT INTO legacy_account_owners(environment,key_hash,user_id,scopes)
         SELECT environment,key_hash,user_id,scopes FROM bound_accounts;
@@ -57,6 +67,7 @@ export function createLocalOrderDb(filename) {
   return {
     accounts,
     copy: createCopyStore(database),
+    closeMail: createCloseMailStore(database),
     copySignals: createCopySignals(database),
     monitorSampler: createMonitorSamplerStore(database),
     monitorWatchlists: createMonitorWatchlists(database),

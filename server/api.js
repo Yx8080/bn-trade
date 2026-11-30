@@ -2,7 +2,7 @@ import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
 import worker from '../worker/index.js'
 import { createLocalOrderDb } from '../worker/local-orders.js'
-import { ApiError, checkTradingEnvironment } from '../worker/trading.js'
+import { ApiError, apiErrorResponse, checkTradingEnvironment, jsonResponse } from '../worker/trading.js'
 import { createBinanceTransport } from './binance-transport.js'
 import { createCopyService } from './copy-service.js'
 import { platformPnl } from './platform-pnl.js'
@@ -12,9 +12,18 @@ import { createPlatformSettlement } from './platform-settlement.js'
 import { accountBinding } from './account-binding.js'
 import { createConfiguredVerifier } from './configured-accounts.js'
 import { createMonitorApi } from './monitor-api.js'
+import { createCloseMailService } from './close-mail.js'
 
 const maxBodyBytes = 8192
 const maxWatchlistBytes = 67_000
+const testMailPath = '/api/monitor/test-mail'
+
+function localSameOrigin(incoming) {
+  const { host, origin, 'sec-fetch-site': site } = incoming.headers
+  return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(incoming.socket.remoteAddress) &&
+    /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(host ?? '') &&
+    (origin === 'http://' + host || origin === 'https://' + host) && (!site || site === 'same-origin')
+}
 
 function fail(response, status, code, message) {
   response.writeHead(status, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' })
@@ -40,9 +49,24 @@ export function createApiMiddleware({ env, databaseFile }) {
   }
   context.verifyConfiguredUser = createConfiguredVerifier(context, 'live')
   const copy = createCopyService(context)
+  const closeMail = createCloseMailService({ env, getStore: () => getDatabase().closeMail,
+    getPortfolioIds: () => getDatabase().monitorWatchlists.ids(), fetchBinance: context.fetchBinance })
   const monitor = createMonitorApi(context, copy.notifyPortfolio)
   const settlement = createPlatformSettlement(context)
   const handlers = new Map([
+    ['/api/monitor/mail-status', request => request.method === 'GET'
+      ? jsonResponse({ state: closeMail ? 'enabled' : env.MONITOR_EMAIL_TO?.trim() ? 'invalid' : 'disabled' })
+      : jsonResponse({ message: '请求方法无效。' }, 405, { Allow: 'GET' })],
+    [testMailPath, async request => {
+      if (request.method !== 'POST') return jsonResponse({ message: '请求方法无效。' }, 405, { Allow: 'POST' })
+      if (!closeMail) return jsonResponse({ code: 'SMTP_NOT_CONFIGURED', message: '请先配置发件邮箱、授权码和收件邮箱。' }, 503)
+      try {
+        const { sent, failed } = await closeMail.sendTest()
+        if (failed) return jsonResponse({ message: `邮件服务器已接受 ${sent} 封，另有 ${failed} 封发送失败，请核对收件邮箱。` })
+        if (sent > 1) return jsonResponse({ message: `邮件服务器已接受 ${sent} 封测试邮件，请查看各自收件箱。` })
+        return jsonResponse({ message: '邮件服务器已接受测试邮件，请查看收件箱。' })
+      } catch (error) { return apiErrorResponse(error) }
+    }],
     ['/api/monitor/status', monitor.handle], ['/api/monitor/watchlist', monitor.handle],
     ['/api/monitor/trades', monitor.handle], ['/api/monitor/positions', monitor.handle],
     ['/api/binance/latest-records', monitor.handle], ['/api/binance/position-history', monitor.handle],
@@ -60,6 +84,11 @@ export function createApiMiddleware({ env, databaseFile }) {
       const url = new URL(incoming.url, 'http://localhost')
       if (!url.pathname.startsWith('/api/')) return fail(outgoing, 404, 'NOT_FOUND', '接口不存在。')
       checkTradingEnvironment(incoming.headers['x-trading-environment'], url.searchParams)
+      const testMail = url.pathname === testMailPath
+      if (testMail && incoming.method === 'POST' && !localSameOrigin(incoming)) {
+        incoming.resume()
+        return fail(outgoing, 403, 'LOCAL_MAIL_TEST_ONLY', '请在本机工作台页面发送测试邮件。')
+      }
       const limit = url.pathname === '/api/monitor/watchlist' ? maxWatchlistBytes : maxBodyBytes
       if (Number(incoming.headers['content-length']) > limit) {
         incoming.resume()
@@ -75,7 +104,7 @@ export function createApiMiddleware({ env, databaseFile }) {
         }
         chunks.push(chunk)
       }
-      if (bytes && (incoming.method === 'GET' || incoming.method === 'HEAD')) {
+      if (bytes && (testMail || incoming.method === 'GET' || incoming.method === 'HEAD')) {
         return fail(outgoing, 400, 'INVALID_BODY', '此请求不接受正文。')
       }
       const headers = new Headers()
@@ -100,7 +129,7 @@ export function createApiMiddleware({ env, databaseFile }) {
     }
   }
   middleware.close = async () => {
-    await Promise.all([monitor.close(), copy.close(), settlement.close()])
+    await Promise.all([monitor.close(), copy.close(), settlement.close(), closeMail?.close()])
     database?.close()
     database = undefined
     return transport.close()

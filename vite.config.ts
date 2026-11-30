@@ -6,7 +6,7 @@ import { createApiMiddleware } from './server/api.js'
 function localApi(server: ViteDevServer | PreviewServer) {
   const { root, mode } = server.config
   const middleware = createApiMiddleware({
-    env: loadEnv(mode, root, ['BINANCE_FUTURES_', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy']),
+    env: loadEnv(mode, root, ['BINANCE_FUTURES_', 'MONITOR_EMAIL_', 'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy']),
     databaseFile: resolve(root, '.trade-data', 'orders.sqlite'),
   })
   server.httpServer?.once('close', () => middleware.close())

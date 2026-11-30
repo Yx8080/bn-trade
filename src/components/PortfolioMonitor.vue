@@ -11,7 +11,8 @@ import {
   Timer,
 } from '@element-plus/icons-vue'
 import { usePortfolioHistory } from '../usePortfolioHistory'
-import { detailUrl, formatAmount, formatNumber, formatTradeAmount, formatTradeTime, shanghaiDate, tradeValue } from '../trades'
+import { detailUrl, fetchCloseMailState, formatAmount, formatNumber, formatTradeAmount, formatTradeTime, sendCloseMailTest,
+  shanghaiDate, tradeValue, type CloseMailState } from '../trades'
 import { reportedPnl, summarizeReportedPnl } from '../pnl'
 import type { LeadPortfolio } from '../portfolios'
 import ClosedPositions from './ClosedPositions.vue'
@@ -68,6 +69,23 @@ function navigateTabs(event: KeyboardEvent) {
   list.querySelector<HTMLButtonElement>('#ledger-tab-' + id)?.focus()
 }
 let away = false
+const mailRequest = new AbortController()
+const mailState = ref<CloseMailState | 'loading' | 'unavailable'>('loading')
+const mailLabels = { enabled: '已配置', disabled: '未启用', invalid: '配置不全', loading: '检查中', unavailable: '状态不可用' }
+const sendingTest = ref(false)
+const mailResult = ref<{ message: string; error?: boolean }>()
+async function testMail() {
+  if (sendingTest.value || mailState.value !== 'enabled') return
+  sendingTest.value = true
+  mailResult.value = undefined
+  try {
+    mailResult.value = { message: await sendCloseMailTest(mailRequest.signal) }
+  } catch (cause) {
+    if (!mailRequest.signal.aborted) mailResult.value = {
+      error: true, message: cause instanceof Error && cause.name !== 'TimeoutError' ? cause.message : '未确认发送结果，请先查看收件箱。',
+    }
+  } finally { sendingTest.value = false }
+}
 function syncVisibility() {
   if (props.visible && !document.hidden && !away) start()
   else stop()
@@ -76,12 +94,16 @@ function leave() { away = true; stop() }
 function returnToPage() { away = false; syncVisibility() }
 watch(() => props.visible, syncVisibility, { flush: 'sync' })
 onMounted(() => {
+  void fetchCloseMailState(mailRequest.signal).then(state => { mailState.value = state }, () => {
+    if (!mailRequest.signal.aborted) mailState.value = 'unavailable'
+  })
   document.addEventListener('visibilitychange', syncVisibility)
   window.addEventListener('pagehide', leave)
   window.addEventListener('pageshow', returnToPage)
   syncVisibility()
 })
 onUnmounted(() => {
+  mailRequest.abort()
   document.removeEventListener('visibilitychange', syncVisibility)
   window.removeEventListener('pagehide', leave)
   window.removeEventListener('pageshow', returnToPage)
@@ -130,6 +152,14 @@ function pnlColor(value: number | null) {
     <div>
       <h1>带单监控</h1>
       <p>查看币安实盘带单员的公开成交与平仓盈亏。</p>
+      <p>
+        成交邮件 <span class="status" :class="{ active: mailState === 'enabled' }">{{ mailLabels[mailState] }}</span>
+        <button v-if="mailState === 'enabled'" class="text-button" type="button" :disabled="sendingTest" @click="testMail">
+          {{ sendingTest ? '正在发送…' : '发送测试邮件' }}
+        </button>
+        <template v-if="mailState === 'disabled' || mailState === 'invalid'"> · SMTP 设置见「操作文档」</template>
+      </p>
+      <p v-if="mailResult" class="notice" :class="{ error: mailResult.error }" role="status">{{ mailResult.message }}</p>
     </div>
     <button class="btn" @click="emit('edit')">
       <EditPen />

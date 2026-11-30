@@ -110,3 +110,23 @@ CREATE TABLE IF NOT EXISTS observed_trades (
 CREATE INDEX IF NOT EXISTS observed_trades_current ON observed_trades(portfolio_id, trade_key)
   WHERE superseded_at_revision IS NULL;
 CREATE INDEX IF NOT EXISTS observed_trades_page ON observed_trades(portfolio_id, updated_at DESC, revision DESC);
+
+CREATE TABLE IF NOT EXISTS monitor_mail_sources (
+  mailbox TEXT NOT NULL,
+  portfolio_id TEXT NOT NULL,
+  since INTEGER NOT NULL,
+  PRIMARY KEY (mailbox, portfolio_id)
+);
+CREATE TABLE IF NOT EXISTS monitor_mail_openings (
+  mailbox TEXT PRIMARY KEY,
+  since INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS monitor_mail_deliveries (
+  mailbox TEXT NOT NULL,
+  portfolio_id TEXT NOT NULL,
+  trade_key TEXT NOT NULL,
+  next_attempt INTEGER NOT NULL,
+  attempts INTEGER NOT NULL,
+  sent_at INTEGER,
+  PRIMARY KEY (mailbox, portfolio_id, trade_key)
+);

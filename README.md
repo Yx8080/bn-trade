@@ -30,6 +30,34 @@ If the monitor reports that the server cannot reach Binance, check whether the m
 
 The server stores guest and account portfolio IDs in SQLite and polls each portfolio for all watchlists that include it. A new or restarted collector looks back up to 24 hours. Collection continues while the server is running, including after you close the browser. Date filters only search the archive. Portfolio notes stay in the browser. To register a custom list saved in an older browser-only version, save it again under **Manage Portfolios**. Times are shown in Beijing time (UTC+8).
 
+## Trade email alerts
+
+The Node.js service sends an email for newly observed opening and closing orders in a monitored lead portfolio. This includes position increases and partial closes. The first enablement and each newly monitored portfolio start with a fresh cutoff, so the initial backfill stays quiet. Existing mailboxes start receiving opening alerts for trades after the update. The server remembers sent orders in SQLite and retries failed deliveries. Alerts cover the saved server watchlists and continue with the browser closed.
+
+To enable email alerts, add the following to `.env.local` and restart the service. Use SMTP credentials from your mail provider. The sender defaults to the SMTP username. Set `MONITOR_EMAIL_FROM` if your provider uses a different sender address.
+
+```dotenv
+MONITOR_EMAIL_TO=recipient@example.com
+MONITOR_EMAIL_SMTP_HOST=smtp.example.com
+MONITOR_EMAIL_SMTP_PORT=465
+MONITOR_EMAIL_SMTP_USER=sender@example.com
+MONITOR_EMAIL_SMTP_PASSWORD="your SMTP app password"
+```
+
+Port 465 uses implicit TLS. Use port 587 for authenticated SMTP with STARTTLS. Leave `MONITOR_EMAIL_TO` unset to turn off delivery.
+
+To notify several people, separate their addresses with commas, for example `MONITOR_EMAIL_TO=you@qq.com,teammate@example.com`. Each address receives its own copy. Delivery history and retries are tracked per address. A recipient added for the first time receives future alerts.
+
+QQ Mail senders can leave out the host and port. The workbench uses `smtp.qq.com:465` for `@qq.com` senders unless you specify other settings. Use the SMTP authorization code generated in QQ Mail. The same QQ address can be used as both sender and recipient.
+
+```dotenv
+MONITOR_EMAIL_TO=your-account@qq.com
+MONITOR_EMAIL_SMTP_USER=your-account@qq.com
+MONITOR_EMAIL_SMTP_PASSWORD="your QQ Mail SMTP authorization code"
+```
+
+After restarting the service, open the local workbench and click **发送测试邮件** beside **成交邮件**. Each configured recipient gets a message labeled **测试** with an opening and a closing example in the same format as live alerts.
+
 ## Copy trading and P&L
 
 For each live account, you can select one or more lead traders in a single strategy. The strategy follows new fills from the time it starts. The selected portfolios share order sizing, leverage, and the limit on concurrent positions. The portfolio that triggers the first entry for a symbol controls that position. The strategy skips signals for that symbol from other portfolios while the position is open. Copy trading positions and fill records show the portfolio that triggered them.

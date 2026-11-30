@@ -144,8 +144,8 @@ function retryDelay(header: string | null) {
   return Number.isSafeInteger(delay) ? Math.max(0, delay) : 0
 }
 
-async function monitorRequest<T>(url: string, init: RequestInit, signal?: AbortSignal) {
-  const timeout = AbortSignal.timeout(15_000)
+async function monitorRequest<T>(url: string, init: RequestInit, signal?: AbortSignal, timeoutMs = 15_000) {
+  const timeout = AbortSignal.timeout(timeoutMs)
   const response = await fetch(url, {
     cache: 'no-store', ...init,
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -184,6 +184,20 @@ export async function fetchObservationStatus(portfolioIds: string[], signal: Abo
   const data = await monitorRequest<{ portfolios: ObservationStatus[] }>(`/api/monitor/status?${params}`, {}, signal)
   if (!Array.isArray(data?.portfolios)) throw Error('服务未能确认监控状态。')
   return data.portfolios
+}
+
+export type CloseMailState = 'enabled' | 'disabled' | 'invalid'
+
+export async function fetchCloseMailState(signal: AbortSignal): Promise<CloseMailState> {
+  const data = await monitorRequest<{ state: CloseMailState }>('/api/monitor/mail-status', {}, signal)
+  if (data?.state === 'enabled' || data?.state === 'disabled' || data?.state === 'invalid') return data.state
+  throw Error('无法读取邮件配置状态。')
+}
+
+export async function sendCloseMailTest(signal: AbortSignal) {
+  const data = await monitorRequest<{ message: string }>('/api/monitor/test-mail', { method: 'POST' }, signal, 45_000)
+  if (typeof data?.message !== 'string') throw Error('无法确认发送结果，请查看收件箱后再试。')
+  return data.message
 }
 
 export async function saveMonitoredPortfolios(portfolioIds: string[], token?: string) {
