@@ -3,10 +3,8 @@ import { decimal, scale, units } from '../worker/futures-sizing.js'
 import { ApiError, apiErrorResponse, binanceRequest, getTradingEnvironment, getTradingUser, invalidData,
   isDecimal, isPositiveDecimal, isValidLeverage, jsonResponse } from '../worker/trading.js'
 import { ledgerIdentity } from './platform-store.js'
+import { historyWeek, readHistoryRange, tradeLookback } from './futures-history-range.js'
 
-const day = 86_400_000
-const week = 7 * day
-const limit = 1000
 const positionSides = ['BOTH', 'LONG', 'SHORT']
 const fillId = /^\d{1,20}$/
 const tradingSymbol = /^[\p{L}\p{Nd}][\p{L}\p{Nd}_-]{0,79}$/u
@@ -20,18 +18,6 @@ const positionKey = ({ symbol, positionSide }) => symbol + '/' + positionSide
 
 function historyChanged() {
   return new ApiError(409, 'POSITION_HISTORY_CHANGED', '查询期间合约仓位发生变化，请重新读取仓位历史。')
-}
-
-async function readRange(read, path, startTime, endTime, params = {}) {
-  const rows = await read(path, { ...params, startTime, endTime, limit })
-  if (!Array.isArray(rows) || rows.length > limit) throw invalidData()
-  if (rows.length < limit) return rows
-  if (startTime === endTime) {
-    throw new ApiError(503, 'POSITION_HISTORY_INCOMPLETE', '币安返回的历史明细达到单次上限，暂时无法核实完整仓位历史。')
-  }
-  const midpoint = Math.floor((startTime + endTime) / 2)
-  const older = await readRange(read, path, startTime, midpoint, params)
-  return older.concat(await readRange(read, path, midpoint + 1, endTime, params))
 }
 
 function normalizeFills(rows, symbol, start, end) {
@@ -117,15 +103,14 @@ function replayPositions(symbol, positions, cutoff) {
 }
 
 async function loadHistory(env, user, environment, asOf = Date.now()) {
-  const cutoff = asOf - week
-  // Binance exposes three months via userTrades. Stay inside its calendar window.
-  const earliest = asOf - 89 * day
+  const cutoff = asOf - historyWeek
+  const earliest = asOf - tradeLookback
   const read = (path, params) => binanceRequest(env, futuresBase, path, { credentials: user, params })
   const positions = async () => futuresPositions(await read('/fapi/v3/positionRisk')).filter(row => settlementSuffix.test(row.symbol))
   const [current, orders, income] = await Promise.all([
     positions(),
-    readRange(read, '/fapi/v1/allOrders', cutoff, asOf - 1),
-    readRange(read, '/fapi/v1/income', cutoff, asOf),
+    readHistoryRange(read, '/fapi/v1/allOrders', cutoff, asOf - 1),
+    readHistoryRange(read, '/fapi/v1/income', cutoff, asOf),
   ])
   if (current.some(row => row.updateTime > asOf)) throw historyChanged()
   const bySymbol = new Map()
@@ -156,11 +141,11 @@ async function loadHistory(env, user, environment, asOf = Date.now()) {
         let end = asOf
         let start = cutoff
         for (;;) {
-          const trades = await readRange(read, '/fapi/v1/userTrades', start, end, { symbol })
+          const trades = await readHistoryRange(read, '/fapi/v1/userTrades', start, end, { symbol })
           replay.consume(normalizeFills(trades, symbol, start, end))
           if (!replay.needsEarlierFills() || start === earliest || failure) break
           end = start - 1
-          start = Math.max(earliest, end - week + 1)
+          start = Math.max(earliest, end - historyWeek + 1)
         }
         rows.push(...replay.result())
       }
@@ -197,7 +182,7 @@ export async function futuresPositionHistory(request, env) {
     if (request.method !== 'GET') return jsonResponse({ message: '请求方法无效。' }, 405, { Allow: 'GET' })
     const user = await getTradingUser(request, env)
     if (!user.apiKey || !user.apiSecret || (user.markets && !user.markets.includes('futures'))) {
-      throw new ApiError(403, 'FUTURES_NOT_CONFIGURED', '请绑定具有合约读取权限的币安密钥。')
+      throw new ApiError(403, 'FUTURES_NOT_CONFIGURED', '当前币安密钥需要合约访问权限。')
     }
     const environment = getTradingEnvironment(env)
     const key = ledgerIdentity(user.id, user.apiKey)

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { isCopyLeverageOverrides } from '../shared/leverage.js'
+import { isLateEntryConfig } from '../shared/copy-entry.js'
 import { ApiError, apiErrorResponse, getTradingEnvironment, getTradingUser, getTradingUserById, isValidLeverage, jsonResponse, readOrderJson } from '../worker/trading.js'
 import { createCopyExchange } from './copy-exchange.js'
 import { runCopyTick } from './copy-engine.js'
@@ -66,8 +67,13 @@ function parseConfig(input) {
     || !['first', 'fixed'].includes(input.repeat) || !count(input.maxEntries)) {
     throw new ApiError(400, 'INVALID_COPY_CONFIG', '请检查每次开仓金额、仓位数、开仓次数和止损金额。')
   }
+  const lateEntry = input.lateEntry
+  if (lateEntry != null && !isLateEntryConfig(lateEntry)) {
+    throw new ApiError(400, 'INVALID_COPY_CONFIG', '请检查最长等待时间和最大价差。')
+  }
   return { portfolioIds: [...portfolioIds].sort(), leverage: input.leverage ?? null, sizingMode, amount: input.amount, repeat: input.repeat, manualPositionPolicy,
-    maxEntries: input.repeat === 'first' ? 1 : input.maxEntries, maxPositions: input.maxPositions, stopLoss: input.stopLoss }
+    maxEntries: input.repeat === 'first' ? 1 : input.maxEntries, maxPositions: input.maxPositions, stopLoss: input.stopLoss,
+    ...(lateEntry && { lateEntry: { maxDelaySeconds: lateEntry.maxDelaySeconds, maxSlippagePercent: lateEntry.maxSlippagePercent } }) }
 }
 
 function restoreState(state) {
@@ -193,7 +199,7 @@ export function createCopyService(env, exchangeFor = createCopyExchange) {
       console.warn('无法读取跟单任务', error?.code ?? error?.name)
     }
   }
-  const timer = setInterval(poll, interval)
+  const timer = setInterval(poll, 1_000)
   timer.unref()
 
   return {
@@ -224,7 +230,7 @@ export function createCopyService(env, exchangeFor = createCopyExchange) {
           return jsonResponse(db.pnl(environment, user.id, page, user.apiKey ? keyIdentity(user) : ''))
         }
         if (user.markets && !user.markets.includes('futures'))
-          throw new ApiError(403, 'FUTURES_NOT_CONFIGURED', '请绑定具有合约读取权限的币安密钥。')
+          throw new ApiError(403, 'FUTURES_NOT_CONFIGURED', '当前币安密钥需要合约访问权限。')
         const record = db.read(environment, user.id)
         let state = restoreState(record?.state ?? emptyState())
         if (request.method === 'GET') return jsonResponse(publicState(state))

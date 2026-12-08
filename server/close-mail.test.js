@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, rmdir } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -111,13 +111,103 @@ test('mail failures retry after a delay and another worker cannot send a reserve
   const first = db.closeMail.claim('mailbox', ids, when)
   assert.equal(first.attempts, 1)
   assert.equal(db.closeMail.claim('mailbox', ids, when + 1), undefined)
-  db.closeMail.retry(first, when)
+  assert.equal(db.closeMail.retry(first, when), true)
   assert.equal(db.closeMail.claim('mailbox', ids, when + 14_999), undefined)
   const second = db.closeMail.claim('mailbox', ids, when + 15_000)
   assert.equal(second.attempts, 2)
   assert.equal(second.tradeId, first.tradeId)
   db.closeMail.sent(second, when + 15_000)
   assert.equal(db.closeMail.claim('mailbox', ids, when + 1_000_000), undefined)
+
+  const tradedAt = when + 1_000_000
+  record(db, ids[0], tradedAt, 'nearly-expired')
+  const failedAt = tradedAt + 4 * 60_000 + 50_000
+  const expiring = db.closeMail.claim('mailbox', ids, failedAt)
+  assert.equal(expiring.attempts, 1)
+  assert.equal(db.closeMail.retry(expiring, failedAt), false)
+  assert.equal(db.closeMail.claim('mailbox', ids, failedAt + 120_000), undefined)
+})
+
+test('a restart sends fresh trades and keeps hours-old fills in the archive without emailing them', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const directory = await mkdtemp(join(tmpdir(), 'bn-trade-mail-freshness-'))
+  const database = join(directory, 'mail.sqlite')
+  t.after(async () => { await rm(database, { force: true }); await rmdir(directory) })
+  const { id } = defaultLeadPortfolios[0]
+  const sent = []
+  let now = epoch
+  async function withService(check) {
+    const db = createLocalOrderDb(database)
+    const service = createCloseMailService({ env, now: () => now, getStore: () => db.closeMail,
+      getPortfolioIds: () => [id], createTransport: () => ({ async sendMail(mail) { sent.push(mail.subject) } }) })
+    try {
+      await service.poll()
+      await check(db, service)
+    }
+    finally { await service.close(); db.close() }
+  }
+
+  await withService(async (db, service) => {
+    now += 1000
+    record(db, id, now, 'already-sent', { symbol: 'BTCUSDT' })
+    await service.poll()
+    now += 1000
+    record(db, id, now, 'stale-after-restart', { symbol: '1000PEPEUSDT' })
+  })
+  now += 4 * 60 * 60_000
+  await withService(async (db, service) => {
+    record(db, id, now - 1000, 'new-close', { symbol: 'ETHUSDT' })
+    await service.poll()
+    assert.deepEqual(sent, ['熬鹰 平多 BTCUSDT', '熬鹰 平多 ETHUSDT'])
+    const archive = db.observedTrades.page({ portfolioId: id, startTime: epoch, endTime: now })
+    assert.deepEqual(archive.list.map(trade => trade.symbol), ['ETHUSDT', '1000PEPEUSDT', 'BTCUSDT'])
+  })
+})
+
+test('an alert stops after two attempts and stays exhausted after the service reopens SQLite', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const directory = await mkdtemp(join(tmpdir(), 'bn-trade-mail-limit-'))
+  const database = join(directory, 'mail.sqlite')
+  t.after(async () => { await rm(database, { force: true }); await rmdir(directory) })
+  const { id } = defaultLeadPortfolios[0]
+  let now = epoch
+  const sendMail = t.mock.fn(async mail => {
+    if (mail.subject.endsWith('BTCUSDT')) throw Object.assign(Error('delivery failed'), { code: 'EENVELOPE' })
+  })
+  async function run(check) {
+    const db = createLocalOrderDb(database)
+    const service = createCloseMailService({ env, now: () => now, getStore: () => db.closeMail,
+      getPortfolioIds: () => [id], createTransport: () => ({ sendMail }) })
+    try { await check(db, service) }
+    finally { await service.close(); db.close() }
+  }
+
+  await run(async (db, service) => {
+    await service.poll()
+    now += 1000
+    record(db, id, now, 'failing-close')
+    await service.poll()
+    assert.equal(sendMail.mock.callCount(), 1)
+    now += 14_999
+    await service.poll()
+    assert.equal(sendMail.mock.callCount(), 1)
+    now++
+    await service.poll()
+    assert.equal(sendMail.mock.callCount(), 2)
+    const [first, second] = sendMail.mock.calls.map(({ arguments: [mail] }) => mail.messageId)
+    assert.equal(first, second)
+  })
+
+  now += 180_000
+  await run(async (db, service) => {
+    await service.poll()
+    assert.equal(sendMail.mock.callCount(), 2)
+    now++
+    record(db, id, now, 'new-close', { symbol: 'ETHUSDT' })
+    await service.poll()
+    assert.deepEqual(sendMail.mock.calls.map(({ arguments: [mail] }) => mail.subject),
+      ['熬鹰 平多 BTCUSDT', '熬鹰 平多 BTCUSDT', '熬鹰 平多 ETHUSDT'])
+  })
 })
 
 test('additional recipients start with new orders and have separate delivery and retry records', async t => {

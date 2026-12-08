@@ -1,13 +1,22 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
-import { Lock, Refresh, Wallet } from '@element-plus/icons-vue'
+import { CaretBottom, CaretTop, Lock, Refresh, Sort, Wallet } from '@element-plus/icons-vue'
 import { getPositionSources, type getSpotAccount, type FuturesAccount, type FuturesSession, type Position, type PositionAttribution } from '../futures'
 import { formatReturnRate, marginReturn } from '../pnl'
 import type { LeadPortfolio } from '../portfolios'
-import { formatAmount, formatNumber, formatTradeTime } from '../trades'
+import { estimateFunding, formatFundingCountdown, isLongPosition, markPosition } from '../position-funding'
+import { summarizeRealizedPnl } from '../position-pnl'
+import { formatAmount, formatFee, formatMarketPrice, formatNumber, formatTradeTime, numericValue } from '../trades'
+import { usePositionDetails } from '../usePositionDetails'
 import FuturesPositionHistory from './FuturesPositionHistory.vue'
 import PositionCloseDialog from './PositionCloseDialog.vue'
 import TradeSource from './TradeSource.vue'
+
+type PnlColumn = 'unrealized' | 'realized'
+const pnlColumns: { key: PnlColumn; label: string; title?: string }[] = [
+  { key: 'unrealized', label: '未实现盈亏' },
+  { key: 'realized', label: '已实现盈亏', title: '部分平仓盈亏加上已结算资金费，成交手续费另计。按保证金币种金额排序。' },
+]
 
 const props = defineProps<{
   market: 'spot' | 'futures'
@@ -19,9 +28,14 @@ const props = defineProps<{
   loading: boolean
   error: string
   fetchedAt: number
+  live?: boolean
+  fundingRevision?: number
 }>()
-const emit = defineEmits<{ connect: []; refresh: [] }>()
+const emit = defineEmits<{ refresh: [] }>()
 const tab = ref<'positions' | 'balances' | 'history'>(props.market === 'futures' ? 'positions' : 'balances')
+const pnlSortColumn = ref<PnlColumn>('unrealized')
+const pnlSortDirection = ref<'ascending' | 'descending'>('descending')
+const pnlSortIcon = computed(() => pnlSortDirection.value === 'ascending' ? CaretTop : CaretBottom)
 const selectedPosition = shallowRef<Position | null>(null)
 watch([() => props.session, () => props.token, () => props.market], () => { selectedPosition.value = null }, { flush: 'sync' })
 const historyRevision = ref(0)
@@ -29,11 +43,22 @@ const proof = ref<PositionAttribution[]>([])
 const sourceError = ref('')
 const sourceLoading = ref(false)
 const sourceRetry = ref(0)
-watch([tab, () => props.account, () => props.session, () => props.token, sourceRetry], async ([active, account, session, token], _, cleanup) => {
-  proof.value = []
+const fundingScopes = { position: '本轮持仓', symbolSinceOpen: '开仓以来 · 合约合计', symbol: '近 7 天 · 合约合计' }
+const positionRevision = computed(() => (props.account?.positions ?? [])
+  .map(({ symbol, positionSide, quantity, entryPrice, updateTime }) => [symbol, positionSide, quantity, entryPrice, updateTime].join(':'))
+  .sort().join(','))
+const { details: positionDetails, now: fundingNow } = usePositionDetails(
+  () => props.market === 'futures' && tab.value === 'positions' ? props.account : undefined,
+  () => props.session,
+  () => props.token,
+)
+watch([tab, positionRevision, () => props.session, () => props.token, () => props.fundingRevision, sourceRetry], async (
+  [active, revision, session, token], [, , previousSession, previousToken], cleanup,
+) => {
+  if (!revision || session !== previousSession || token !== previousToken) proof.value = []
   sourceError.value = ''
   sourceLoading.value = false
-  if (active !== 'positions' || !account?.positions.length || !session || !token || props.market !== 'futures') return
+  if (active !== 'positions' || !revision || !session || !token || props.market !== 'futures') return
   const controller = new AbortController()
   cleanup(() => controller.abort())
   sourceLoading.value = true
@@ -43,23 +68,76 @@ watch([tab, () => props.account, () => props.session, () => props.token, sourceR
     if (result.environment !== session.environment || !Array.isArray(result.positions)) throw Error('返回的来源记录与当前账户环境不一致。')
     proof.value = result.positions
   } catch (cause) {
-    if (!controller.signal.aborted) sourceError.value = cause instanceof Error ? cause.message : '读取来源失败。'
+    if (!controller.signal.aborted) sourceError.value = cause instanceof Error ? cause.message : '读取持仓成交失败。'
   } finally {
     if (!controller.signal.aborted) sourceLoading.value = false
   }
 }, { immediate: true })
 const positions = computed(() => {
   const byLeg = new Map(proof.value.map(row => [row.symbol + ':' + row.positionSide, row]))
-  return (props.account?.positions ?? []).map(position => {
+  const current = props.account?.positions ?? []
+  const positionsPerSymbol = new Map<string, number>()
+  for (const { symbol } of current) positionsPerSymbol.set(symbol, (positionsPerSymbol.get(symbol) ?? 0) + 1)
+  return current.map(position => {
     const origin = byLeg.get(position.symbol + ':' + position.positionSide)
     const matches = origin?.quantity === position.quantity && origin.entryPrice === position.entryPrice
       && origin.updateTime === position.updateTime
-    const roi = marginReturn(Number(position.unrealizedPnl), Number(position.positionInitialMargin))
-    return { ...position, roi, origin: matches ? origin : undefined }
+    const partialClose = matches && origin.partialClose?.asset === position.marginAsset ? origin.partialClose : null
+    const settledFunding = matches ? origin.settledFunding ?? null : null
+    const hasOtherLeg = positionsPerSymbol.get(position.symbol) !== 1
+    const realizedPnl = summarizeRealizedPnl(partialClose, settledFunding, hasOtherLeg)
+    const details = positionDetails.value.get(position.symbol)
+    const funding = details?.funding
+    const marked = markPosition(position, details?.liveMarkPrice)
+    const roi = marginReturn(marked.unrealizedPnl, marked.positionMargin)
+    return { ...position, marked, roi, origin: matches ? origin : undefined, realizedPnl,
+      realizedPnlTitle: realizedPnlDetails(partialClose, settledFunding), leverage: details?.leverage, funding,
+      fundingPayment: funding ? estimateFunding(position, funding) : null }
   })
 })
+const sortedPositions = computed(() => {
+  const column = pnlSortColumn.value
+  const direction = pnlSortDirection.value === 'ascending' ? 1 : -1
+  const rows = positions.value.map(position => {
+    const amount = column === 'unrealized'
+      ? position.marked.unrealizedPnl
+      : position.realizedPnl?.amounts.find(({ asset }) => asset === position.marginAsset)?.amount
+    return { position, amount: numericValue(amount) }
+  })
+  rows.sort((left, right) => {
+    if (left.amount === right.amount) return 0
+    if (left.amount === null) return 1
+    if (right.amount === null) return -1
+    return (left.amount - right.amount) * direction
+  })
+  return rows.map(({ position }) => position)
+})
+
+function sortPnl(column: PnlColumn) {
+  pnlSortDirection.value = pnlSortColumn.value === column && pnlSortDirection.value === 'descending'
+    ? 'ascending' : 'descending'
+  pnlSortColumn.value = column
+}
+function signedMarketAmount(amount: string) {
+  return (Number(amount) > 0 ? '+' : '') + formatMarketPrice(amount)
+}
+function realizedPnlDetails(partialClose: PositionAttribution['partialClose'], funding: PositionAttribution['settledFunding']) {
+  const close = partialClose
+    ? `部分平仓盈亏 ${signedMarketAmount(partialClose.realizedPnl)} ${partialClose.asset}，已平 ${formatMarketPrice(partialClose.quantity)}`
+    : '部分平仓盈亏待核对'
+  if (!funding) return `${close}\n已结算资金费待核对`
+  const amounts = funding.amounts.map(({ asset, amount }) => `${signedMarketAmount(amount)} ${asset}`).join('，')
+  return `${close}\n已结算资金费 ${amounts || '暂无结算'}（${fundingScopes[funding.scope]}）\n`
+    + `${formatTradeTime(funding.since)} 至 ${formatTradeTime(funding.through)}（UTC+8）`
+}
 function directionLabel(position: Position) {
-  return position.positionSide === 'LONG' || (position.positionSide === 'BOTH' && Number(position.quantity) > 0) ? '多仓' : '空仓'
+  return isLongPosition(position) ? '多仓' : '空仓'
+}
+function fundingPaymentLabel(amount: number) {
+  const absolute = Math.abs(amount)
+  const value = absolute > 0 && absolute < 0.001 ? '<0.001' : formatFee(absolute)
+  const label = amount > 0 ? '预计收入' : amount < 0 ? '预计扣除' : '预计'
+  return `${label} ${value}`
 }
 function refresh() {
   historyRevision.value++
@@ -81,8 +159,7 @@ function refresh() {
     </div>
     <div v-if="!session" class="empty-state">
       <span class="empty-icon"><Lock /></span>
-      <strong>连接账户以查看{{ market === 'futures' ? '持仓与余额' : '现货余额' }}</strong>
-      <button class="text-button" @click="emit('connect')">连接账户</button>
+      <strong>本地{{ market === 'futures' ? '合约' : '现货' }}账户未就绪</strong>
     </div>
     <template v-else>
       <div v-if="market === 'futures'" class="account-tabs" role="group" aria-label="合约账户视图">
@@ -95,7 +172,7 @@ function refresh() {
       <FuturesPositionHistory v-if="market === 'futures' && tab === 'history'" :environment="session.environment"
         :token="token" :revision="historyRevision" />
       <p v-else-if="error" class="notice error" role="alert">{{ error }}</p>
-      <div v-else-if="tab === 'positions'" class="table-scroll" tabindex="0" aria-label="当前合约持仓">
+      <div v-else-if="tab === 'positions'" class="table-scroll position-table" tabindex="0" role="region" aria-label="当前合约持仓">
         <table>
           <thead>
             <tr>
@@ -105,17 +182,27 @@ function refresh() {
               <th class="numeric">数量</th>
               <th class="numeric">开仓均价</th>
               <th class="numeric">标记价格</th>
-              <th class="numeric">未实现盈亏</th>
+              <th v-for="column in pnlColumns" :key="column.key" scope="col" class="numeric position-sort-heading"
+                :aria-sort="pnlSortColumn === column.key ? pnlSortDirection : undefined" :title="column.title">
+                <button type="button" class="position-sort" @click="sortPnl(column.key)">
+                  {{ column.label }}
+                  <component :is="pnlSortColumn === column.key ? pnlSortIcon : Sort" aria-hidden="true" />
+                </button>
+              </th>
               <th class="numeric" title="未实现盈亏 ÷ 仓位初始保证金">收益率</th>
+              <th class="numeric" title="预计收付按当前仓位数量、标记价格和资金费率计算，以币安结算为准。">资金费率 / 下次结算</th>
               <th scope="col" class="position-action">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr
-              v-for="position in positions"
+              v-for="position in sortedPositions"
               :key="position.symbol + position.positionSide"
             >
-              <td><strong>{{ position.symbol }}</strong></td>
+              <td>
+                <strong>{{ position.symbol }}</strong>
+                <span v-if="position.leverage" class="position-leverage" title="当前杠杆倍数">{{ ' · ' + position.leverage + 'X' }}</span>
+              </td>
               <td>
                 <span v-if="sourceLoading" class="source-loading">正在核对…</span>
                 <TradeSource v-else :sources="position.origin?.sources ?? []" :complete="position.origin?.complete ?? false" :entries="entries" />
@@ -123,20 +210,46 @@ function refresh() {
               <td>{{ directionLabel(position) }}</td>
               <td class="numeric">{{ formatNumber(Math.abs(Number(position.quantity))) }}</td>
               <td class="numeric">{{ formatNumber(Number(position.entryPrice)) }}</td>
-              <td class="numeric">{{ formatNumber(Number(position.markPrice)) }}</td>
+              <td class="numeric">{{ formatNumber(Number(position.marked.markPrice)) }}</td>
               <td
                 class="numeric pnl-cell"
                 :class="{
-                  gain: Number(position.unrealizedPnl) > 0,
-                  loss: Number(position.unrealizedPnl) < 0,
+                  gain: position.marked.unrealizedPnl > 0,
+                  loss: position.marked.unrealizedPnl < 0,
                 }"
               >
-                {{ formatAmount(Number(position.unrealizedPnl)) }}
+                {{ formatAmount(position.marked.unrealizedPnl) }}
                 <small>{{ position.marginAsset }}</small>
+              </td>
+              <td class="numeric" :title="position.realizedPnlTitle">
+                <template v-if="position.realizedPnl">
+                  <div v-for="{ asset, amount } in position.realizedPnl.amounts" :key="asset" class="pnl-cell"
+                    :class="{ gain: Number(amount) > 0, loss: Number(amount) < 0 }">
+                    {{ signedMarketAmount(amount) }} <small>{{ asset }}</small>
+                  </div>
+                  <span v-if="position.realizedPnl.basis === 'contract'" class="position-amount-detail">含合约资金费 · 参考</span>
+                  <span v-else-if="position.realizedPnl.basis === 'partialClose'" class="position-amount-detail">仅减仓盈亏</span>
+                </template>
+                <span v-else class="source-loading">{{ sourceLoading ? '正在核对…' : '待核对' }}</span>
               </td>
               <td class="numeric pnl-cell" :class="{ gain: (position.roi ?? 0) > 0, loss: (position.roi ?? 0) < 0 }"
                 :title="position.roi === null ? '暂未取得仓位初始保证金' : undefined">
                 {{ formatReturnRate(position.roi) }}
+              </td>
+              <td class="numeric">
+                <template v-if="position.funding && position.funding.nextFundingTime > fundingNow">
+                  {{ formatNumber(Number(position.funding.rate) * 100) }}%
+                  <span v-if="position.fundingPayment !== null" class="funding-payment"
+                    :class="{ gain: position.fundingPayment > 0, loss: position.fundingPayment < 0 }">
+                    {{ fundingPaymentLabel(position.fundingPayment) }} <small>{{ position.marginAsset }}</small>
+                  </span>
+                  <span class="funding-countdown" :title="formatTradeTime(position.funding.nextFundingTime) + ' UTC+8'">
+                    距结算 {{ formatFundingCountdown(position.funding.nextFundingTime, fundingNow) }}
+                    <template v-if="position.funding.intervalHours"> · 每 {{ position.funding.intervalHours }} 小时</template>
+                  </span>
+                </template>
+                <span v-else-if="position.funding" class="funding-countdown">结算数据更新中…</span>
+                <span v-else title="暂无资金费数据" class="source-loading">—</span>
               </td>
               <td class="position-action">
                 <button type="button" class="btn small" :aria-label="'平仓 ' + position.symbol + ' ' + directionLabel(position)"
@@ -148,7 +261,7 @@ function refresh() {
         <p v-if="!account?.positions.length" class="blank-row">
           {{ loading ? '正在读取持仓…' : '暂无 U 本位合约持仓' }}
         </p>
-        <p v-if="sourceError" class="notice warning" role="status">持仓来源核对失败。{{ sourceError }}
+        <p v-if="sourceError" class="notice warning" role="status">持仓成交核对失败。{{ sourceError }}
           <button type="button" class="text-button" @click="sourceRetry++">重试</button>
         </p>
       </div>
@@ -188,7 +301,8 @@ function refresh() {
         </p>
       </div>
       <div v-if="tab !== 'history' && fetchedAt" class="ledger-footer">
-        最近读取 {{ formatTradeTime(fetchedAt) }} UTC+8
+        <span>最近读取 {{ formatTradeTime(fetchedAt) }} UTC+8</span>
+        <span v-if="live">账户推送已连接</span>
       </div>
       <PositionCloseDialog v-if="market === 'futures'" :key="session.environment + ':' + session.id"
         :session="session" :token="token" :position="selectedPosition" @close="selectedPosition = null" @refresh="refresh" />
@@ -197,7 +311,28 @@ function refresh() {
 </template>
 
 <style scoped>
+.position-sort-heading { padding: 0; }
+.position-sort {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  width: 100%;
+  padding: 13px 15px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-weight: inherit;
+}
+.position-sort svg { width: 12px; height: 12px; }
+.position-sort:hover,
+.position-sort-heading[aria-sort] .position-sort { color: var(--green); }
+.position-sort:focus-visible { outline-offset: -3px; }
 .source-loading { font-size: 12px; color: var(--muted); }
+.position-amount-detail { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; font-weight: 500; }
+.position-leverage { color: var(--muted); font-weight: 600; }
+.funding-payment { margin-inline-start: 5px; font-weight: 650; }
+.funding-countdown { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
 .position-action { text-align: right; }
 @media (max-width: 760px) {
   .position-action { position: sticky; right: 0; box-shadow: -1px 0 var(--line); }

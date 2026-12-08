@@ -46,7 +46,7 @@ const props = defineProps<{
   leverageError: string
   leverageLoading: boolean
 }>()
-const emit = defineEmits<{ connect: []; ordered: []; refresh: []; refreshLeverage: [] }>()
+const emit = defineEmits<{ ordered: []; refresh: []; refreshLeverage: [] }>()
 const futures = computed(() => props.market === 'futures')
 const mode = ref<FuturesPositionMode | null>(null)
 const modeError = ref('')
@@ -61,7 +61,7 @@ watch([() => futures.value && props.active, () => props.session, () => props.tok
     modeError.value = ''
     if (!active || !session) return
     if (!token || session.environment !== environment) {
-      modeError.value = '请重新连接当前环境的账户。'
+      modeError.value = '账户交易环境已变更，请刷新页面。'
       return
     }
     const controller = new AbortController()
@@ -223,21 +223,16 @@ function checkQuote() {
 }
 function canPreviewDirection(direction: ManualDirection) {
   if (!futures.value || !props.active || preview.value || inFlight.value || calculating.value || pending.value) return false
-  if (!props.session) return true
-  if (!mode.value || awaitingFunds.value || inputIssue.value || directionIssue(direction) || !canUseQuote.value) return false
+  if (!props.session || !mode.value || awaitingFunds.value || inputIssue.value || directionIssue(direction) || !canUseQuote.value) return false
   if (type.value === 'LIMIT' && !positive(limit.value)) return false
   if (!positive(openingAmount.value)) return false
   if (sizeMode.value === 'quantity') return openingMarginFor(direction) != null
   return isAppLeverage(effectiveLeverage.value, props.maxLeverage)
 }
 function beginPreview() {
-  if (!props.active || preview.value || calculating.value || inFlight.value || pending.value) return
+  if (!props.session || !props.active || preview.value || calculating.value || inFlight.value || pending.value) return
   failure.value = ''
   result.value = undefined
-  if (!props.session) {
-    emit('connect')
-    return
-  }
   if (!checkQuote()) return
   previewTime.value = Date.now()
   previewPrice.value = props.price
@@ -417,7 +412,7 @@ function positionName(value: string) {
         </div>
         <div v-else class="market-execution"><span>委托价格</span><span>按市场价格成交</span></div>
         <OpeningBalance :funds="funds" :slider="sizeMode === 'margin'"
-          :selected-amount="Number(marginAmount)" @select="selectMargin" @refresh="emit('refresh')" @connect="emit('connect')">
+          :selected-amount="Number(marginAmount)" @select="selectMargin" @refresh="emit('refresh')">
           <div class="field amount-field">
             <div class="amount-heading">
               <label :for="leveragePanelId + '-amount'">{{ sizeMode === 'margin' ? '本单保证金' : sizeMode === 'equityPercent' ? '占总权益比例' : '委托数量' }}</label>
@@ -456,8 +451,8 @@ function positionName(value: string) {
           <span class="input-unit"><input v-model.trim="quantity" inputmode="decimal" placeholder="0.00" :required="!!session" /><b>USDT</b></span>
         </label>
         <p class="ticket-hint">以可用 USDT 购买 {{ base }}，实际成交数量由撮合价格决定。</p>
-        <button type="submit" class="btn primary submit-order" :disabled="inFlight || calculating || !!pending">
-          {{ !session ? '连接账户后下单' : inFlight ? '正在处理…' : '预览订单' }}
+        <button type="submit" class="btn primary submit-order" :disabled="!session || inFlight || calculating || !!pending">
+          {{ !session ? '交易账户未就绪' : inFlight ? '正在处理…' : '预览订单' }}
         </button>
       </template>
     </form>

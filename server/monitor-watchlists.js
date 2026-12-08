@@ -1,4 +1,4 @@
-import { defaultLeadPortfolios } from '../shared/lead-portfolios.js'
+import { defaultLeadPortfolios, isBinancePortfolioId, okxLeadCode } from '../shared/lead-portfolios.js'
 import { ApiError } from '../worker/trading.js'
 
 const guest = 'guest'
@@ -6,7 +6,11 @@ const defaults = defaultLeadPortfolios.map(({ id }) => id)
 const maxPortfolios = 2_000
 
 export function validMonitorIds(ids, limit = maxPortfolios) {
-  return Array.isArray(ids) && ids.length <= limit && ids.every(id => typeof id === 'string' && /^\d{1,30}$/.test(id))
+  return Array.isArray(ids) && ids.length <= limit && ids.every(isBinancePortfolioId)
+}
+
+export function validOkxLeadIds(ids, limit = maxPortfolios) {
+  return Array.isArray(ids) && ids.length <= limit && ids.every(okxLeadCode)
 }
 
 export function createMonitorWatchlists(db) {
@@ -22,12 +26,19 @@ export function createMonitorWatchlists(db) {
     return [...portfolios]
   }
 
-  function write(owner, portfolioIds) {
+  function write(owner, portfolioIds, exchange = 'binance') {
+    const key = owner ?? guest
     db.exec('BEGIN IMMEDIATE')
     try {
-      save.run(owner ?? guest, JSON.stringify([...new Set(portfolioIds)]))
+      const existing = read.get(key)
+      const current = existing ? JSON.parse(existing.ids) : defaults
+      const combined = exchange === 'okx' ? [...current.filter(isBinancePortfolioId), ...portfolioIds]
+        : [...portfolioIds, ...current.filter(okxLeadCode)]
+      const updated = [...new Set(combined)]
+      save.run(key, JSON.stringify(updated))
       if (ids().length > maxPortfolios) throw new ApiError(409, 'MONITOR_LIMIT', '服务端监控组合已达到上限，请先移除不再关注的组合。')
       db.exec('COMMIT')
+      return updated
     } catch (error) {
       db.exec('ROLLBACK')
       throw error
@@ -37,16 +48,17 @@ export function createMonitorWatchlists(db) {
   return { ids, save: write, get(owner) { return JSON.parse(read.get(owner ?? guest)?.ids ?? 'null') } }
 }
 
-export function createMonitorSamplerStore(db) {
-  const lease = db.prepare(`INSERT INTO portfolio_monitor_lease (id, owner, expires_at) VALUES (1, ?, ?)
+export function createMonitorSamplerStore(db, exchange = 'binance') {
+  const table = exchange === 'okx' ? 'okx_lead_monitor' : 'portfolio_monitor'
+  const lease = db.prepare(`INSERT INTO ${table}_lease (id, owner, expires_at) VALUES (1, ?, ?)
     ON CONFLICT(id) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at
     WHERE owner = excluded.owner OR expires_at <= ? RETURNING next_at AS nextAt`)
-  const schedule = db.prepare('UPDATE portfolio_monitor_lease SET next_at = ? WHERE id = 1 AND owner = ?')
-  const release = db.prepare('UPDATE portfolio_monitor_lease SET expires_at = 0 WHERE id = 1 AND owner = ?')
-  const status = db.prepare('SELECT payload FROM portfolio_monitor_status WHERE portfolio_id = ?')
-  const save = db.prepare(`INSERT INTO portfolio_monitor_status (portfolio_id, payload) VALUES (?, ?)
+  const schedule = db.prepare(`UPDATE ${table}_lease SET next_at = ? WHERE id = 1 AND owner = ?`)
+  const release = db.prepare(`UPDATE ${table}_lease SET expires_at = 0 WHERE id = 1 AND owner = ?`)
+  const status = db.prepare(`SELECT payload FROM ${table}_status WHERE portfolio_id = ?`)
+  const save = db.prepare(`INSERT INTO ${table}_status (portfolio_id, payload) VALUES (?, ?)
     ON CONFLICT(portfolio_id) DO UPDATE SET payload = excluded.payload`)
-  const remove = db.prepare('DELETE FROM portfolio_monitor_status WHERE portfolio_id = ?')
+  const remove = db.prepare(`DELETE FROM ${table}_status WHERE portfolio_id = ?`)
   return {
     claim: (owner, now, expires) => lease.get(owner, expires, now),
     schedule: (owner, nextAt) => schedule.run(nextAt, owner),

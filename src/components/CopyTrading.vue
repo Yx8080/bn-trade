@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ArrowDown, CircleCheck, Refresh, Tickets } from '@element-plus/icons-vue'
 import { COPY_LEVERAGE_TIERS, isAppLeverage, isCopyLeverageOverrides } from '../../shared/leverage.js'
+import { defaultLateEntry, minimumEntrySeconds, maximumEntrySeconds, maximumSlippagePercent, isLateEntryConfig } from '../../shared/copy-entry.js'
 import { getCopyEquity, getCopyStatus, updateCopyStatus, type BoundSession, type CopyConfig, type CopyStatus } from '../futures'
 import type { OpeningFunds } from '../opening-funds'
 import type { LeadPortfolio } from '../portfolios'
@@ -12,10 +13,11 @@ import OpeningBalance from './OpeningBalance.vue'
 
 const props = defineProps<{ entries: LeadPortfolio[]; session: BoundSession | null; token: string; funds: OpeningFunds }>()
 const savedDraft = defineModel<CopyConfig | null>('draft', { required: true })
-const emit = defineEmits<{ connect: []; edit: []; refresh: [] }>()
+const emit = defineEmits<{ edit: []; refresh: [] }>()
 function copyPlan(plan: CopyConfig): CopyConfig {
   const leverage = plan.leverage !== null && typeof plan.leverage === 'object' ? { ...plan.leverage } : plan.leverage
-  return { ...plan, leverage, portfolioIds: [...plan.portfolioIds], manualPositionPolicy: plan.manualPositionPolicy ?? 'skip' }
+  return { ...plan, leverage, portfolioIds: [...plan.portfolioIds], manualPositionPolicy: plan.manualPositionPolicy ?? 'skip',
+    ...(plan.lateEntry && { lateEntry: { ...plan.lateEntry } }) }
 }
 const draft = ref<CopyConfig>(savedDraft.value ? copyPlan(savedDraft.value) : {
   portfolioIds: props.entries.slice(0, 1).map(entry => entry.id), sizingMode: 'margin', amount: 0, leverage: 'max', repeat: 'fixed',
@@ -36,6 +38,13 @@ const locked = computed(() => Boolean(status.value?.enabled || status.value?.pen
 const managedConfig = computed(() => locked.value ? status.value?.config : null)
 const synchronized = computed(() => Boolean(status.value && !statusError.value))
 const fixed = computed(() => draft.value.repeat === 'fixed')
+const lateEntryEnabled = computed({
+  get: () => Boolean(draft.value.lateEntry),
+  set(enabled: boolean) {
+    if (enabled) draft.value.lateEntry ??= { ...defaultLateEntry }
+    else delete draft.value.lateEntry
+  },
+})
 const config = computed<CopyConfig>(() => ({ ...draft.value, maxEntries: fixed.value ? draft.value.maxEntries : 1 }))
 const portfolios = computed(() => {
   const extra = draft.value.portfolioIds.filter(id => !props.entries.some(entry => entry.id === id))
@@ -62,7 +71,7 @@ const fundingIssue = computed(() => checkFunding(estimate.value.margin))
 const previewFundingIssue = computed(() => checkFunding(previewEstimate.value?.margin ?? null))
 const positionCount = computed(() => status.value?.positions.length ?? 0)
 const stateLabel = computed(() => {
-  if (!props.session) return '访客预览'
+  if (!props.session) return '设置预览'
   if (!synchronized.value) return statusError.value ? '状态待核实' : '正在读取'
   if (status.value?.enabled) return '跟单中'
   if (locked.value) return '已暂停新开仓'
@@ -199,15 +208,13 @@ function prepare() {
   } else if (![plan.maxEntries, plan.maxPositions].every(n => Number.isInteger(n) && n >= 1 && n <= 100)) {
     revealAdvanced()
     actionError.value = '开仓次数和同时持仓数须为 1 至 100 的整数。'
+  } else if (plan.lateEntry && !isLateEntryConfig(plan.lateEntry)) {
+    revealAdvanced()
+    actionError.value = '请检查最长等待时间和最大价差。'
   } else if (!busy.value && !status.value?.enabled) {
     preview.value = copyPlan(plan)
     if (percentMode.value && props.session) void refreshEquity()
   }
-}
-function connectForStart() {
-  savedDraft.value = copyPlan(draft.value)
-  preview.value = null
-  emit('connect')
 }
 function matchesConfig(left: CopyConfig, right: CopyConfig | null) {
   return right != null && left.portfolioIds.length === right.portfolioIds.length
@@ -216,6 +223,8 @@ function matchesConfig(left: CopyConfig, right: CopyConfig | null) {
     && (left.manualPositionPolicy ?? 'skip') === (right.manualPositionPolicy ?? 'skip')
     && left.sizingMode === right.sizingMode && left.amount === right.amount
     && left.stopLoss === right.stopLoss && JSON.stringify(left.leverage) === JSON.stringify(right.leverage)
+    && left.lateEntry?.maxDelaySeconds === right.lateEntry?.maxDelaySeconds
+    && left.lateEntry?.maxSlippagePercent === right.lateEntry?.maxSlippagePercent
 }
 async function submit(action: 'start' | 'pause') {
   const session = props.session
@@ -318,6 +327,8 @@ async function submit(action: 'start' | 'pause') {
           <dl class="copy-overview">
             <div><dt>已有仓位时</dt><dd>{{ managedConfig.manualPositionPolicy === 'add' ? '自动加仓' : '跳过' }}</dd></div>
             <div><dt>跟单开仓方式</dt><dd>{{ managedConfig.repeat === 'fixed' ? '自动加仓 · 最多 ' + managedConfig.maxEntries + ' 次' : '首笔' }}</dd></div>
+            <div v-if="managedConfig.lateEntry" class="copy-tiers"><dt>延迟限价跟单</dt>
+              <dd>{{ managedConfig.lateEntry.maxDelaySeconds }} 秒 · 最大价差 {{ managedConfig.lateEntry.maxSlippagePercent }}%</dd></div>
             <div v-if="managedTierSummary" class="copy-tiers"><dt>自定义杠杆</dt><dd>{{ managedTierSummary }}</dd></div>
           </dl>
         </details>
@@ -370,7 +381,7 @@ async function submit(action: 'start' | 'pause') {
             <small>已选 {{ draft.portfolioIds.length }} 个组合</small>
           </fieldset>
         </fieldset>
-        <OpeningBalance :funds="funds" @refresh="refreshFunds" @connect="emit('connect')">
+        <OpeningBalance :funds="funds" @refresh="refreshFunds">
           <label class="field">
             <span>{{ percentMode ? '每笔保证金占总权益（%）' : draft.sizingMode === 'margin' ? '每笔初始保证金（USDT）' : '每笔合约价值（USDT）' }}</span>
             <input v-model.number="amountInput" type="number" step="0.00000001" min="0.00000001"
@@ -384,7 +395,7 @@ async function submit(action: 'start' | 'pause') {
           <span v-if="estimate.margin != null && estimate.notional != null">初始保证金约 <strong>{{ formatNumber(estimate.margin) }} USDT</strong>，按设置倍数估算合约价值约 <strong>{{ formatNumber(estimate.notional) }} USDT</strong>，未计手续费。</span>
           <span v-else-if="estimate.margin != null && draft.leverage === 'max'">预计初始保证金 <strong>{{ formatNumber(estimate.margin) }} USDT</strong>，合约价值按开仓时的最高可用杠杆计算。</span>
           <span v-else-if="estimate.margin != null && typeof draft.leverage === 'object' && draft.leverage !== null">预计初始保证金 <strong>{{ formatNumber(estimate.margin) }} USDT</strong>，合约价值按匹配档位和可用杠杆计算。</span>
-          <span v-else-if="percentMode && !session">连接账户后可预估每笔保证金与合约价值。</span>
+          <span v-else-if="percentMode && !session">合约账户就绪后可预估每笔保证金与合约价值。</span>
           <span v-else-if="draft.sizingMode === 'notional' && draft.leverage == null">原策略按每笔合约价值下单，实际初始保证金取决于交易对的杠杆倍数。</span>
         </p>
         <p v-if="percentMode && equityError" class="notice warning" role="status">{{ equityError }} <button type="button" class="text-button" @click="refreshEquity">重试</button></p>
@@ -435,6 +446,24 @@ async function submit(action: 'start' | 'pause') {
                   <small>所有已选组合共用，按交易对计数</small>
                 </label>
               </div>
+              <label class="copy-entry-toggle">
+                <input v-model="lateEntryEnabled" type="checkbox" />延迟限价跟单
+              </label>
+              <div v-if="draft.lateEntry" class="two-fields">
+                <label class="field">
+                  <span>最长等待（秒）</span>
+                  <input v-model.number="draft.lateEntry.maxDelaySeconds" type="number"
+                    :min="minimumEntrySeconds" :max="maximumEntrySeconds" step="1" required />
+                  <small>从带单成交时起算</small>
+                </label>
+                <label class="field">
+                  <span>最大价差（%）</span>
+                  <input v-model.number="draft.lateEntry.maxSlippagePercent" type="number"
+                    min="0" :max="maximumSlippagePercent" step="0.01" required />
+                  <small>相对带单成交价的不利价差</small>
+                </label>
+              </div>
+              <p v-if="draft.lateEntry" class="ticket-hint">按限价立即尝试成交，剩余数量自动取消。带单员隐藏持仓时，平仓检查以公开成交为准。</p>
             </fieldset>
           </div>
         </details>
@@ -448,7 +477,13 @@ async function submit(action: 'start' | 'pause') {
       <ul v-if="status?.events.length" class="copy-events" tabindex="0" aria-label="跟单执行记录">
         <li v-for="(event, i) in status.events" :key="i">
           <time :datetime="new Date(event.time).toISOString()">{{ formatTradeTime(event.time) }}</time>
-          <span>{{ event.message }}</span>
+          <div>
+            <span>{{ event.message }}</span>
+            <small v-if="event.signal" class="copy-event-signal">
+              {{ portfolioName(event.signal.portfolioId) }} · 成交 {{ formatTradeTime(event.signal.time) }}
+              <template v-if="event.signal.publishedAt != null"> · 信号可用 {{ formatTradeTime(event.signal.publishedAt) }}</template>
+            </small>
+          </div>
         </li>
       </ul>
       <p v-else class="ticket-hint">暂无执行记录。</p>
@@ -480,24 +515,28 @@ async function submit(action: 'start' | 'pause') {
         <div><dt>已有仓位时</dt><dd>{{ preview.manualPositionPolicy === 'add' ? '自动加仓' : '跳过' }}
           <small v-if="preview.manualPositionPolicy === 'add'" class="review-id">仅对本平台手动开的同向仓位加仓，整个仓位共用杠杆。</small></dd></div>
         <div><dt>跟单开仓方式</dt><dd>{{ preview.repeat === 'first' ? '首笔' : '自动加仓，最多开仓 ' + preview.maxEntries + ' 次（含首笔）' }}</dd></div>
+        <div v-if="preview.lateEntry"><dt>延迟限价跟单</dt><dd>
+          最长等待 {{ preview.lateEntry.maxDelaySeconds }} 秒 · 最大价差 {{ preview.lateEntry.maxSlippagePercent }}%
+          <small class="review-id">开仓使用 IOC 限价单，未成交余量自动取消。</small>
+        </dd></div>
         <div><dt>同时持仓上限</dt><dd>{{ preview.maxPositions }} 个交易对</dd></div>
         <div><dt>单仓止损</dt><dd>跟单仓位浮亏 {{ formatNumber(preview.stopLoss) }} USDT 时触发</dd></div>
       </dl>
-      <p v-if="preview.sizingMode === 'equityPercent'" class="dialog-description">每次开仓或加仓使用当时的账户总权益重新计算。{{ !session ? '连接账户后可查看金额估算。' : '' }}</p>
+      <p v-if="preview.sizingMode === 'equityPercent'" class="dialog-description">每次开仓或加仓使用当时的账户总权益重新计算。</p>
       <p v-if="preview.sizingMode === 'equityPercent' && equityLoading" class="ticket-hint" role="status">正在读取账户总权益…</p>
       <p v-if="preview.sizingMode === 'equityPercent' && equityError" class="notice error" role="alert">{{ equityError }} <button type="button" class="text-button" @click="refreshEquity">重试</button></p>
       <p v-if="previewFundingIssue" class="notice warning" role="status">{{ previewFundingIssue }}</p>
-      <p class="dialog-description">{{ session ? '确认后服务端将自动执行新信号，关闭页面后继续运行。' : '连接账户后需再次预览并确认启动。' }}</p>
+      <p class="dialog-description">{{ session ? '确认后服务端将自动执行新信号，关闭页面后继续运行。' : '合约账户就绪后可启动实盘跟单。' }}</p>
       <div class="dialog-actions">
         <button class="btn" @click="preview = null">返回修改</button>
         <button v-if="session" class="btn primary" :disabled="busy || !synchronized || status?.enabled || awaitingEquity || !!previewFundingIssue" @click="submit('start')">确认启动实盘跟单</button>
-        <button v-else class="btn primary" @click="connectForStart">连接账户</button>
       </div>
     </WorkspaceDialog>
   </div>
 </template>
 
 <style scoped>
+.copy-entry-toggle { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .copy-mode-group { display: grid; gap: 7px; min-width: 0; padding: 0; margin: 0; border: 0; }
 .copy-modes {
   display: flex;
@@ -650,6 +689,7 @@ async function submit(action: 'start' | 'pause') {
   overflow-wrap: anywhere;
 }
 .copy-events time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.copy-event-signal { display: block; color: var(--muted); font-size: 12px; }
 @container (max-width: 430px) {
   .copy-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { runCopyTick } from './copy-engine.js'
+import { createLocalOrderDb } from '../worker/local-orders.js'
 
 const start = 1_800_000_000_000
 const id = '5075281354358777856'
@@ -72,6 +73,60 @@ test('only eligible fresh signals open; fixed adds and symbol/entry caps apply w
   assert(f.snapshots.some(s => s.pending?.clientOrderId === f.orders[0][4]))
 })
 
+test('a late publication records an expired opening once and can still follow an opening within 30 seconds', async t => {
+  const f = fixture()
+  const db = createLocalOrderDb(':memory:')
+  t.after(() => db.close())
+  f.state.feedFloor = start
+  f.state.openedAfter = start
+  f.state.since = start + 175_000
+  const tick = offset => runCopyTick(f.state, f.exchange, f.save, start + offset, db.copySignals.read)
+  db.copySignals.publish(id, start, start + 175_000, [], start + 175_000)
+  await tick(175_000)
+
+  // The sample coverage is already known. Only the newly disclosed fills have changed.
+  const late = signal(5_000)
+  const fresh = signal(160_000, eth)
+  db.copySignals.publish(id, start, start + 175_000, [late, fresh], start + 180_000)
+  await tick(180_000)
+  db.copySignals.publish(id, start + 150_000, start + 190_000, [late, fresh], start + 190_000)
+  await tick(190_000)
+
+  assert.deepEqual(f.orders.map(order => order[1]), [eth])
+  const skipped = f.state.events.filter(event => event.signal?.time === late.time)
+  assert.equal(skipped.length, 1)
+  assert.match(skipped[0].message, /BTCUSDT.*超过 30 秒/)
+  assert.deepEqual(skipped[0].signal, { portfolioId: id, time: late.time, publishedAt: start + 180_000 })
+})
+
+test('the delayed mode opens a recent public fill and skips an expired or already closed signal', async t => {
+  const f = fixture({ lateEntry: { maxDelaySeconds: 180, maxSlippagePercent: 0.5 } })
+  const db = createLocalOrderDb(':memory:')
+  t.after(() => db.close())
+  f.state.feedFloor = start
+  f.state.openedAfter = start
+  f.state.since = start + 195_000
+  const eligible = { ...signal(25_000), leadPrice: '100.1' }
+  const closed = { ...signal(24_000, eth), leadPrice: '99' }
+  const expired = { ...signal(1_000, sol), leadPrice: '101' }
+  const noPrice = signal(28_000, 'LTCUSDT')
+  const fills = [eligible, closed, expired, noPrice, signal(27_000, eth, 'close')]
+  db.copySignals.publish(id, start, start + 195_000, fills, start + 200_000)
+  const attempts = []
+  f.exchange.open = async (symbol, direction, amount, clientId, leverage, sizing, guard, entry) => {
+    attempts.push({ symbol, entry })
+    assert.equal(f.snapshots.at(-1).pending.orderType, 'LIMIT')
+    return { ...ack('open', symbol, direction, clientId, 0.4, 'EXPIRED'), type: 'LIMIT', timeInForce: 'IOC' }
+  }
+  await runCopyTick(f.state, f.exchange, f.save, start + 200_000, db.copySignals.read)
+  assert.deepEqual(attempts, [{ symbol: btc, entry: { leadPrice: '100.1', maxSlippagePercent: 0.5, deadline: start + 205_000 } }])
+  assert.deepEqual(f.state.positions.map(({ symbol, quantity }) => ({ symbol, quantity })), [{ symbol: btc, quantity: 0.4 }])
+  assert.equal(f.state.pending, null)
+  assert(f.state.events.some(event => /ETHUSDT.*平仓信号/.test(event.message)))
+  assert(f.state.events.some(event => /SOLUSDT.*超过 180 秒/.test(event.message)))
+  assert(f.state.events.some(event => /LTCUSDT.*成交价无法核实/.test(event.message)))
+})
+
 test('first mode ignores adds, exits entire owned quantity on matching direction, accepts a newer fresh first entry', async () => {
   const f = fixture({ repeat: 'first' })
   f.feed.push(signal(1), signal(2), signal(3, btc, 'close', 'SHORT'), signal(4, btc, 'close'), signal(5))
@@ -96,6 +151,18 @@ test('pausing retains stop and leader exits, ignores adds and blocks old signals
   f.feed.push(signal(290,btc,'open','LONG','late'))
   await f.tick(500)
   assert.equal(f.orders.length,5)
+})
+
+test('a newly disclosed close can exit its owned trade after the earlier samples missed it', async () => {
+  const f = fixture()
+  f.feed.push(signal(1))
+  await f.tick(1_000)
+  await f.tick(170_000)
+  f.feed.push(signal(2_000, btc, 'close'), signal(3_000))
+  await f.tick(180_000)
+
+  assert.deepEqual(f.orders.map(order => order[0]), ['open', 'close'])
+  assert.equal(f.state.positions.length, 0)
 })
 
 test('initial unmanaged and manually changed holdings are left untouched', async () => {

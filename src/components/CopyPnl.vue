@@ -4,10 +4,11 @@ import { Lock, Refresh } from '@element-plus/icons-vue'
 import { getCopyPnl, getPlatformPnl, getPlatformValuation, type PlatformValuation, type CopyAmount, type FuturesSession } from '../futures'
 import type { LeadPortfolio } from '../portfolios'
 import { formatAmount, formatFee, formatNumber, formatTradeTime } from '../trades'
+import { usePagedRows } from '../usePagedRows'
 import ExchangeActivity from './ExchangeActivity.vue'
+import ScrollingTable from './ScrollingTable.vue'
 
 const props = defineProps<{ session: FuturesSession | null; token: string; entries: LeadPortfolio[] }>()
-const emit = defineEmits<{ connect: [] }>()
 const revision = ref(0)
 const source = ref<'copy' | 'manual'>('copy')
 const names = computed(() => new Map(props.entries.map(entry => [entry.id, entry.name || entry.id])))
@@ -15,36 +16,9 @@ const columns = [
   { key: 'realized', label: '已实现盈亏' }, { key: 'fees', label: '手续费' }, { key: 'net', label: '净额' },
 ] as const
 
-function useLedger<T extends { pageSize: number; total: number }>(read: (token: string, page: number, signal: AbortSignal) => Promise<T>) {
-  const page = ref(1)
-  const loading = ref(false)
-  const error = ref('')
-  const snapshot = shallowRef<{ page: number; at: number; data: T }>()
-  const result = computed(() => snapshot.value?.data)
-  const current = computed(() => snapshot.value?.page === page.value ? snapshot.value.data : null)
-  const pages = computed(() => result.value ? Math.max(1, Math.ceil(result.value.total / result.value.pageSize)) : 1)
-  watch([() => props.token, page, revision], async ([token, number], _, onCleanup) => {
-    if (!props.session || !token) return
-    const controller = new AbortController()
-    onCleanup(() => controller.abort())
-    error.value = ''
-    loading.value = true
-    try {
-      const data = await read(token, number, controller.signal)
-      if (controller.signal.aborted) return
-      const last = Math.max(1, Math.ceil(data.total / data.pageSize))
-      if (number > last) page.value = last
-      else snapshot.value = { page: number, at: Date.now(), data }
-    } catch (cause) {
-      if (!controller.signal.aborted) error.value = cause instanceof Error ? cause.message : '读取平台记录失败。'
-    } finally {
-      if (!controller.signal.aborted) loading.value = false
-    }
-  }, { immediate: true })
-  return { page, loading, error, snapshot, result, current, pages }
-}
-const copy = useLedger(getCopyPnl)
-const manual = useLedger(getPlatformPnl)
+const accountScope = () => props.session ? props.token : ''
+const copy = usePagedRows(accountScope, revision, getCopyPnl, row => row.clientOrderId)
+const manual = usePagedRows(accountScope, revision, getPlatformPnl, row => `${row.market}:${row.clientOrderId}`)
 const valuation = shallowRef<PlatformValuation | null>(null)
 const valuationError = ref('')
 watch([() => props.token, revision], async ([token], _, onCleanup) => {
@@ -60,8 +34,8 @@ watch([() => props.token, revision], async ([token], _, onCleanup) => {
     if (!controller.signal.aborted) valuationError.value = cause instanceof Error ? cause.message : '持仓估值暂不可用。'
   }
 }, { immediate: true })
-const copyData = copy.result
-const manualData = manual.result
+const copyData = computed(() => copy.snapshot.value?.data)
+const manualData = computed(() => manual.snapshot.value?.data)
 const ledger = computed(() => source.value === 'copy' ? copy : manual)
 const pendingCount = computed(() => (copyData.value?.pendingCount ?? 0) + (manualData.value?.pendingCount ?? 0))
 const settledTotals = computed(() => {
@@ -77,16 +51,16 @@ const settledTotals = computed(() => {
   return [...totals.values()]
 })
 const rows = computed(() => {
-  if (source.value === 'manual') return manual.current.value?.rows.map(row => ({
+  if (source.value === 'manual') return manual.rows.value.map(row => ({
     ...row, label: row.market === 'spot' ? '手动现货' : '手动合约', portfolio: '',
     action: row.side === 'BUY' ? '买入' : '卖出',
     price: row.quantity > 0 && row.quote > 0 ? row.quote / row.quantity : null,
-  })) ?? []
-  return copy.current.value?.rows.map(row => ({
+  }))
+  return copy.rows.value.map(row => ({
     ...row, label: '合约跟单', portfolio: names.value.get(row.portfolioId) || row.portfolioId,
     action: (row.kind === 'open' ? '开' : '平') + (row.direction === 'LONG' ? '多' : '空'),
     status: '',
-  })) ?? []
+  }))
 })
 const loading = computed(() => copy.loading.value || manual.loading.value)
 const errors = computed(() => [
@@ -97,12 +71,11 @@ const errors = computed(() => [
 
 <template>
   <header class="page-heading">
-    <div><h1>盈亏情况</h1><p>查看本平台跟单、手动合约和现货买入的成交、手续费与持仓估值。</p></div>
+    <div><h1>盈亏情况</h1><p>查看跟单、手动合约和历史现货的成交、手续费与持仓估值。</p></div>
     <button v-if="session" class="btn" :disabled="loading" @click="revision++"><Refresh />{{ loading ? '读取中' : '刷新盈亏' }}</button>
   </header>
   <section v-if="!session" class="panel empty-state">
-    <span class="empty-icon"><Lock /></span><strong>连接账户以查看平台盈亏</strong>
-    <button class="btn" @click="emit('connect')">连接账户</button>
+    <span class="empty-icon"><Lock /></span><strong>本地账户就绪后将显示平台盈亏</strong>
   </section>
   <template v-else>
     <div class="pnl-account"><strong>{{ session.name }}</strong>
@@ -141,7 +114,7 @@ const errors = computed(() => [
     </div>
     <p v-if="valuationError || valuation?.valuationError" class="notice warning" role="status">{{ valuationError || valuation?.valuationError }}</p>
     <section class="panel pnl-section">
-      <div class="ledger-heading"><h2>平台现货买入估值</h2></div>
+      <div class="ledger-heading"><h2>历史现货买入估值</h2></div>
       <p v-if="valuation?.spot.length" class="pnl-note">按平台买入成本、净数量和当前价格估算。跨交易对买卖或充提可能改变实际持有批次。这里的估值单独展示。</p>
       <div v-if="valuation?.spot.length" class="table-scroll"><table>
         <thead><tr><th>交易对</th><th class="numeric">买入数量</th><th class="numeric">成本（USDT）</th><th class="numeric">估计市值（USDT）</th><th class="numeric">未实现盈亏（USDT）</th></tr></thead>
@@ -150,18 +123,20 @@ const errors = computed(() => [
           <td class="numeric">{{ formatAmount(row.value) }}</td><td class="numeric">{{ row.unrealized == null ? '待估值' : formatAmount(row.unrealized, true) }}</td>
         </tr></tbody>
       </table></div>
-      <p v-else class="pnl-note">{{ valuation ? '暂无平台现货买入记录。' : '现货估值暂未返回。' }}</p>
+      <p v-else class="pnl-note">{{ valuation ? '暂无历史现货买入记录。' : '现货估值暂未返回。' }}</p>
     </section>
     <section class="panel pnl-section" :aria-busy="ledger.loading.value">
-      <div class="ledger-heading"><h2>平台成交记录</h2><span v-if="ledger.result.value" class="count">{{ ledger.result.value.total }} 笔</span></div>
+      <div class="ledger-heading"><h2>平台成交记录</h2><span v-if="ledger.snapshot.value" class="count">{{ ledger.snapshot.value.data.total }} 笔</span></div>
       <nav class="trade-tabs record-tabs" aria-label="平台成交来源">
         <button type="button" :aria-pressed="source === 'copy'" @click="source = 'copy'">合约跟单</button>
         <button type="button" :aria-pressed="source === 'manual'" @click="source = 'manual'">手动合约与现货</button>
       </nav>
-      <div v-if="rows.length" class="table-scroll">
+      <ScrollingTable v-if="rows.length" :key="source" label="平台成交明细" :has-more="ledger.hasMore.value"
+        :loading="ledger.loadingMore.value" :paused="ledger.loading.value" :error="ledger.moreError.value"
+        :reset-key="ledger.scrollRevision.value" @more="ledger.loadMore">
         <table class="pnl-trades"><thead><tr><th>{{ source === 'manual' ? '最近成交时间' : '提交时间' }}（UTC+8）</th><th>交易对 / 币安订单号</th><th>下单来源</th><th>方向</th>
           <th class="numeric">成交数量</th><th class="numeric">均价</th><th v-for="item in columns" :key="item.key" class="numeric">{{ item.label }}</th></tr></thead>
-          <tbody><tr v-for="row in rows" :key="row.symbol + row.clientOrderId">
+          <tbody><tr v-for="row in rows" :key="`${row.label}:${row.clientOrderId}`">
             <td>{{ formatTradeTime(row.time) }}</td>
             <td :title="'客户订单号 ' + row.clientOrderId"><strong>{{ row.symbol }}</strong><small class="pnl-order-id">{{ row.orderId || row.clientOrderId }}</small></td>
             <td>{{ row.label }}<small v-if="row.portfolio" class="pnl-order-id">{{ row.portfolio }}</small></td>
@@ -174,13 +149,8 @@ const errors = computed(() => [
             </td></template>
           </tr></tbody>
         </table>
-      </div>
-      <p v-else class="pnl-note">{{ ledger.loading.value ? '正在读取成交记录…' : ledger.current.value ? '暂无此来源的平台记录。' : '平台记录暂未返回。' }}</p>
-      <div v-if="ledger.pages.value > 1" class="ledger-footer">
-        <button class="text-button" :disabled="ledger.page.value <= 1 || ledger.loading.value" @click="ledger.page.value--">上一页</button>
-        <span>第 {{ ledger.page.value }} / {{ ledger.pages.value }} 页</span>
-        <button class="text-button" :disabled="ledger.page.value >= ledger.pages.value || ledger.loading.value" @click="ledger.page.value++">下一页</button>
-      </div>
+      </ScrollingTable>
+      <p v-else class="pnl-note">{{ ledger.loading.value ? '正在读取成交记录…' : ledger.snapshot.value ? '暂无此来源的平台记录。' : '平台记录暂未返回。' }}</p>
     </section>
     <ExchangeActivity :token="token" :revision="revision" />
   </template>

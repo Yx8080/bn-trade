@@ -162,8 +162,7 @@ h2 {
   background: transparent;
   text-align: left;
 }
-.app-nav button:hover,
-.sidebar-icon:hover {
+.app-nav button:hover {
   background: #223c35;
 }
 .app-nav button.selected {
@@ -204,16 +203,6 @@ h2 {
   color: #aabeb2;
   font-size: 11px;
   margin-top: 3px;
-}
-.sidebar-icon {
-  margin-left: auto;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: #c3d8c9;
-  padding: 6px;
-  display: grid;
-  place-items: center;
 }
 .main-shell {
   min-width: 0;
@@ -326,16 +315,6 @@ h2 {
   min-height: 34px;
   font-size: 12px;
 }
-.btn.account-button {
-  min-height: 37px;
-  border-color: #23473c;
-  border-radius: 8px;
-  background: #23473c;
-  color: #fff;
-  font-size: 12px;
-}
-.account-button svg { color: #d4e8d8; }
-.btn.account-button:hover { background: #2f5b4a; border-color: #2f5b4a; }
 .icon-button {
   width: 34px;
   height: 34px;
@@ -639,16 +618,6 @@ td small {
   font-size: 13px;
   line-height: 1.7;
 }
-.current-identity {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 14px;
-  padding: 7px 10px;
-  border-radius: 6px;
-  background: #f1f5ee;
-  font-size: 12px;
-}
 .dialog-actions {
   justify-content: flex-end;
   margin-top: 20px;
@@ -726,12 +695,16 @@ td small {
     gap: 2px;
     padding: 0;
     border: 0;
+    min-width: 0;
+    overflow-x: auto;
   }
   .app-nav button {
     min-height: 34px;
+    flex-shrink: 0;
     gap: 5px;
     padding: 0 9px;
     font-size: 12px;
+    white-space: nowrap;
   }
   .app-nav button svg {
     width: 15px;
@@ -786,7 +759,6 @@ td small {
   }
   .app-nav {
     flex: 1 0 100%;
-    overflow-x: auto;
   }
   .app-nav button {
     flex: 1 0 auto;
@@ -803,7 +775,6 @@ td small {
   .topbar-tools { gap: 7px; }
   .breadcrumb > span, .breadcrumb > svg { display: none; }
   .breadcrumb strong { white-space: nowrap; }
-  .btn.account-button { min-height: 40px; padding-inline: 11px; }
   .main-content {
     padding: 20px 12px 28px;
   }
@@ -829,9 +800,6 @@ td small {
   }
   .watchlist-card {
     padding: 13px;
-  }
-  .watchlist {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .lead-chip {
     gap: 6px;

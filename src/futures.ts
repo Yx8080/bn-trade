@@ -1,4 +1,5 @@
 import type { CopyLeverageOverrides } from '../shared/leverage.js'
+import type { LateEntryConfig } from '../shared/copy-entry.js'
 
 export const tradingEnvironment = 'live'
 export type Environment = typeof tradingEnvironment
@@ -22,13 +23,8 @@ export interface BoundSession extends FuturesSession {
   expiresAt: number
 }
 
-export interface BindingInput {
-  environment: Environment
-  apiKey: string
-  apiSecret: string
-}
-
 export interface CopyConfig {
+  lateEntry?: LateEntryConfig
   portfolioIds: string[]
   leverage: number | 'max' | CopyLeverageOverrides | null
   sizingMode: 'margin' | 'equityPercent' | 'notional'
@@ -44,7 +40,11 @@ export interface CopyStatus {
   enabled: boolean
   config: CopyConfig | null
   positions: { portfolioId: string; symbol: string; direction: 'LONG' | 'SHORT'; quantity: number; entries: number; entryPrice: number }[]
-  events: { time: number; message: string }[]
+  events: {
+    time: number
+    message: string
+    signal?: { portfolioId: string; time: number; publishedAt?: number | null }
+  }[]
   lastCheck: number | null
   error: string
   pending: { portfolioId: string; symbol: string; clientOrderId: string } | null
@@ -117,6 +117,19 @@ export interface Position {
   updateTime: number
 }
 
+export interface PositionFunding {
+  rate: string
+  markPrice: string
+  nextFundingTime: number
+  intervalHours?: number
+}
+
+export interface PositionDetails {
+  symbol: string
+  leverage?: number
+  funding?: PositionFunding
+}
+
 export interface FuturesAccount extends Pick<FuturesSession, 'name' | 'environment'> {
   positions: Position[]
   balances: { asset: string; walletBalance: string; availableBalance: string }[]
@@ -146,6 +159,8 @@ export interface PositionSource {
 export interface PositionAttribution extends Pick<Position, 'symbol' | 'positionSide' | 'quantity' | 'entryPrice' | 'updateTime'> {
   sources: PositionSource[]
   complete: boolean
+  partialClose: { quantity: string; realizedPnl: string; asset: string; openedAt: number } | null
+  settledFunding: { scope: 'position' | 'symbolSinceOpen' | 'symbol'; since: number; through: number; amounts: { asset: string; amount: string }[] } | null
 }
 
 export interface FuturesPositionHistory {
@@ -281,67 +296,23 @@ export const createClientOrderId = () => crypto.randomUUID()
 export const getSession = (token: string, signal?: AbortSignal) =>
   request<FuturesSession>('futures/session', token, signal)
 
-export async function getBindingEnvironment(signal?: AbortSignal): Promise<Environment> {
-  const result = await request<{ environment: Environment; credentialStorage?: string; identity?: string }>('accounts/bind', undefined, signal)
-  if (result?.environment !== tradingEnvironment) throw environmentChanged()
-  if (result.credentialStorage !== 'memory' || result.identity !== 'binance-uid') {
-    throw new FuturesError('INCOMPATIBLE_BINDING', 409, '当前后端未确认支持内存密钥和币安 UID。请使用新版代码重启交易服务，再点击重试。')
-  }
-  return result.environment
-}
-
-export async function bindAccount(input: BindingInput): Promise<BoundSession & { token: string }> {
-  if (input.environment !== tradingEnvironment) throw environmentChanged()
-  if (typeof window !== 'undefined' && !window.isSecureContext)
-    throw Error('请使用 HTTPS 或本机 localhost 地址绑定密钥。')
-  let response: Response
-  let data
-  try {
-    response = await fetch('/api/accounts/bind', {
-      method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-Trading-Environment': input.environment },
-      body: JSON.stringify({ ...input, identity: 'binance-uid' }), cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(45_000),
-    })
-    data = await response.json()
-  } catch {
-    throw Error('暂时无法确认绑定结果，请检查服务连接后重试。')
-  }
-  if (!response.ok) {
-    if (data?.code === 'BINDING_RATE_LIMITED' || response.status === 429) throw Error('验证请求过于频繁，请稍后再试。')
-    if (data?.code === 'ENVIRONMENT_CHANGED') throw Error('交易环境已变更，请重新打开连接窗口。')
-    if (data?.code === 'BINDING_POLICY_MISMATCH') throw Error('页面和后端的账户验证方式不一致。请重启新版交易服务并刷新页面。')
-    if (data?.code === 'ACCOUNT_HISTORY_BUSY') throw Error('旧工作区正在处理交易。请等当前任务完成后再连接。')
-    if (data?.code === 'ACCOUNT_HISTORY_CONFLICT') throw Error('旧工作区和 UID 工作区存在重叠记录。系统已保留原数据，请核对两边的策略和订单。')
-    if (data?.code === 'UID_UNAVAILABLE') throw Error('币安未返回可验证的账户 UID。请核对当前环境和密钥的账户读取权限后重试。')
-    if (data?.code === 'UID_MISMATCH') throw Error('币安返回的账户标识不一致。请核对密钥及所属环境后重新连接。')
-    if (data?.code === 'BINDING_REJECTED' || data?.code === 'INVALID_BINDING' ||
-      response.status === 400 || response.status === 401 || response.status === 403) {
-      throw Error('验证失败，请核对密钥所属环境、API Key、API Secret、读取权限和币安 IP 白名单。')
-    }
-    throw Error('交易服务暂时无法验证密钥，请稍后再试。')
-  }
-  if (data?.environment !== input.environment || typeof data.token !== 'string' || !data.token ||
+export async function getLocalSession(signal?: AbortSignal): Promise<(BoundSession & { token: string }) | null> {
+  const result = await request<{ session: (BoundSession & { token: string }) | null }>(
+    'accounts/session', undefined, signal, undefined, tradingEnvironment, 30_000)
+  const data = result?.session
+  if (data === null) return null
+  if (data?.environment !== tradingEnvironment || typeof data.token !== 'string' || !/^bs_[A-Za-z0-9_-]{43}$/.test(data.token) ||
     typeof data.id !== 'string' || !data.id || typeof data.name !== 'string' || !data.name ||
     typeof data.uid !== 'string' || !/^[1-9]\d{0,19}$/.test(data.uid) ||
     data.issuer !== 'live' || data.id !== 'uid:' + data.uid ||
     !Number.isSafeInteger(data.expiresAt) || data.expiresAt <= Date.now() ||
     !Array.isArray(data.markets) || !data.markets.length || !data.markets.every((market: unknown) => market === 'futures' || market === 'spot')) {
-    if (typeof data?.token === 'string' && data.token) void revokeSession(data.token).catch(() => {})
-    throw Error('交易服务返回了无效的会话信息，请重新绑定。')
+    throw new FuturesError('INVALID_LOCAL_SESSION', 502, '交易服务返回了无效的本地账户信息。')
   }
   const { environment, id, uid, issuer, name, markets, expiresAt, token, previousWorkspaceId } = data
   return { environment, id, uid, issuer, name, markets, expiresAt, token,
     ...(typeof previousWorkspaceId === 'string' && /^bound-[a-f0-9]{64}$/.test(previousWorkspaceId)
       ? { previousWorkspaceId } : {}) }
-}
-
-export async function revokeSession(token: string) {
-  const environment = tradingEnvironment
-  const response = await fetch('/api/accounts/session', {
-    method: 'DELETE', headers: { Authorization: 'Bearer ' + token, 'X-Trading-Environment': environment },
-    redirect: 'error', cache: 'no-store', keepalive: true,
-    signal: AbortSignal.timeout(10_000),
-  })
-  if (!response.ok && response.status !== 401) throw Error('服务器暂未确认会话注销。')
 }
 
 export const getCopyStatus = (token: string, signal?: AbortSignal) =>
@@ -354,7 +325,13 @@ export const getFuturesPositionHistory = (token: string, environment: Environmen
   request<FuturesPositionHistory>('futures/position-history', token, signal, undefined, environment, 60_000)
 
 export const getPositionSources = (token: string, signal?: AbortSignal) =>
-  request<{ environment: Environment; positions: PositionAttribution[] }>('futures/position-sources', token, signal)
+  request<{ environment: Environment; positions: PositionAttribution[] }>(
+    'futures/position-sources', token, signal, undefined, undefined, 60_000)
+
+export const getPositionDetails = (token: string, symbols: string[], signal?: AbortSignal, includeFunding = true) =>
+  request<{ environment: Environment; rows: PositionDetails[] }>(
+    'futures/position-details?' + new URLSearchParams({ symbols: symbols.join(','), ...(!includeFunding && { funding: '0' }) }),
+    token, signal)
 
 export const getCopyPnl = (token: string, page: number, signal?: AbortSignal) =>
   request<CopyPnlPage>('futures/copy-pnl?' + new URLSearchParams({ page: String(page) }), token, signal)

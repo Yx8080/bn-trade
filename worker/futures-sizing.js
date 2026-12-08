@@ -45,7 +45,7 @@ function commonStep(first, second) {
   return first / a * second
 }
 
-export async function getContract(env, base, symbol) {
+export function getContracts(env, base) {
   let cached = marketInfo.get(env)
   if (!cached || cached.base !== base || Date.now() >= cached.expiresAt) {
     const info = binanceRequest(env, base, '/fapi/v1/exchangeInfo').then(data => {
@@ -56,7 +56,17 @@ export async function getContract(env, base, symbol) {
     marketInfo.set(env, cached)
     info.catch(() => { if (marketInfo.get(env) === cached) marketInfo.delete(env) })
   }
-  return (await cached.info).get(symbol)
+  return cached.info
+}
+
+export async function getContract(env, base, symbol) {
+  return (await getContracts(env, base)).get(symbol)
+}
+
+export async function getTradingPerpetuals(env, base) {
+  const contracts = await getContracts(env, base)
+  return [...contracts.values()].filter(contract => contract.status === 'TRADING'
+    && (contract.contractType === 'PERPETUAL' || contract.contractType === 'TRADIFI_PERPETUAL'))
 }
 
 function lotRules(market, type) {
@@ -76,7 +86,8 @@ export async function symbolRules(env, base, symbol, type = 'MARKET') {
     throw new ApiError(409, 'COPY_MARKET_UNAVAILABLE', '该 USDT 合约当前不支持所选订单类型。')
   }
   const rules = lotRules(market, type)
-  return { ...rules, minNotional: units(market.filters.find(filter => filter.filterType === 'MIN_NOTIONAL')?.notional) }
+  return { ...rules, minNotional: units(market.filters.find(filter => filter.filterType === 'MIN_NOTIONAL')?.notional),
+    ...(type === 'LIMIT' && { priceFilter: market.filters.find(filter => filter.filterType === 'PRICE_FILTER') }) }
 }
 
 export async function closeLotRules(env, base, symbol) {

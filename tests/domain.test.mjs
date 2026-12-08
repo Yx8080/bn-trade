@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fetchObservedTrades, fetchClosedPositions, fetchObservationStatus, saveMonitoredPortfolios, formatAmount, formatFee, formatNumber, formatTradeAmount, TradeRequestError } from '../src/trades.ts'
-import { formatReturnRate, linearPnl, linearPnlFromMargin, marginReturn, reportedPnl, summarizeReportedPnl } from '../src/pnl.ts'
+import { formatReturnRate, linearPnl, linearPnlFromMargin, marginReturn, reportedPnl } from '../src/pnl.ts'
 import { loadWatchlist, saveWatchlist } from '../src/portfolios.ts'
 
-test('成交金额按绝对值选择显示精度，披露盈亏在汇总后取舍小数', () => {
+test('成交金额按绝对值选择显示精度，逐笔盈亏保留两位小数', () => {
   assert.equal(formatTradeAmount(841.810292), '841.81')
   assert.equal(formatTradeAmount(170087.7694986), '170,087.77')
   assert.equal(formatTradeAmount(-1560), '-1,560.00')
@@ -15,10 +15,7 @@ test('成交金额按绝对值选择显示精度，披露盈亏在汇总后取�
   assert.equal(formatTradeAmount(null), '—')
 
   const close = { positionSide: 'LONG', side: 'SELL', executedQty: 1, quoteAsset: 'USDT', totalPnl: 3.004 }
-  const [summary] = summarizeReportedPnl([close, close])
   assert.equal(formatAmount(reportedPnl(close), true), '+3.00')
-  assert.equal(summary.pnl, 6.008)
-  assert.equal(formatAmount(summary.pnl, true), '+6.01')
 })
 
 test('盈亏和手续费以固定小数位显示，价格保留原有精度', () => {
@@ -38,7 +35,7 @@ test('盈亏和手续费以固定小数位显示，价格保留原有精度', ()
 test('公开查询保留服务端错误说明和限流时间，纯文本错误回退到 HTTP 状态', async t => {
   const fetch = t.mock.method(globalThis, 'fetch', () =>
     Response.json({ message: '服务端连接币安超时。' }, { status: 504, headers: { 'Retry-After': '12' } }))
-  await assert.rejects(fetchClosedPositions('1', 1), error =>
+  await assert.rejects(fetchClosedPositions(['1'], 1), error =>
     error instanceof TradeRequestError && error.message === '服务端连接币安超时。'
       && error.status === 504 && error.retryAfterMs === 12_000)
   fetch.mock.mockImplementation(() => new Response('<html>Bad gateway</html>', { status: 502 }))
@@ -47,7 +44,7 @@ test('公开查询保留服务端错误说明和限流时间，纯文本错误�
   })
 })
 
-test('公开平仓盈亏按结算币分别汇总，保留零，排除缺失值、开仓和未成交订单', async t => {
+test('逐笔披露平仓盈亏保留零，排除缺失值、开仓和未成交订单', async t => {
   const close = { positionSide: 'LONG', side: 'SELL', executedQty: '0.001', quoteAsset: 'USDT', totalPnl: '1.50' }
   const rows = [
     close,
@@ -68,11 +65,6 @@ test('公开平仓盈亏按结算币分别汇总，保留零，排除缺失值�
   const page = await fetchObservedTrades({ portfolioId: '1', startTime: 0, endTime: 1 }, 'next')
   assert.equal(page.cursor, undefined)
   assert.deepEqual(page.list.map(reportedPnl), [1.5, -2.25, 0, null, null, null, null, null, 1.5])
-  assert.deepEqual(summarizeReportedPnl(page.list), [
-    { asset: 'USDC', pnl: 1.5, count: 1 },
-    { asset: 'USDT', pnl: -0.75, count: 3 },
-  ])
-  assert.deepEqual(summarizeReportedPnl([]), [])
 })
 
 test('线性合约的多空方向相反，按数量和价差计算毛盈亏', () => {
@@ -108,21 +100,22 @@ test('保证金收益率按比例显示并保留正负方向，缺少有效保�
   assert.equal(formatReturnRate(marginReturn(10, NaN)), '—')
 })
 
-test('完整仓位按本地记录分页，保留结算币种与未披露盈亏', async t => {
+test('完整仓位按所选组合合并分页，保留组合、结算币种与未披露盈亏', async t => {
   const position = { symbol: 'ETHUSDT', positionId: '1173503880041443328', asset: 'USDT',
-    side: 'Long', closed: 1795445614673, roi: 0.03 }
+    side: 'Long', closed: 1795445614673, roi: 0.03, portfolioId: '123' }
   t.mock.method(globalThis, 'fetch', (url, init) => {
-    assert.equal(url, '/api/monitor/positions?portfolioId=123&pageNumber=2&pageSize=10')
-    assert.equal(init.body, undefined)
+    assert.equal(url, '/api/monitor/positions')
+    assert.equal(init.method, 'POST')
+    assert.deepEqual(JSON.parse(init.body), { portfolioIds: ['123', '456'], pageNumber: 2, pageSize: 10 })
     return Response.json({ total: 12, pageSize: 10, rows: [
       { ...position, closingPnl: -14523.75111698 },
-      { ...position, positionId: '2', closingPnl: null },
+      { ...position, positionId: '2', closingPnl: null, portfolioId: '456' },
     ] })
   })
-  const result = await fetchClosedPositions('123', 2)
+  const result = await fetchClosedPositions(['123', '456'], 2)
   assert.equal(result.total, 12)
-  assert.deepEqual(result.rows.map(row => [row.positionId, row.closingPnl, row.asset]),
-    [['1173503880041443328', -14523.75111698, 'USDT'], ['2', null, 'USDT']])
+  assert.deepEqual(result.rows.map(row => [row.positionId, row.closingPnl, row.asset, row.portfolioId]),
+    [['1173503880041443328', -14523.75111698, 'USDT', '123'], ['2', null, 'USDT', '456']])
 })
 
 test('组合状态只读，保存操作单独提交后台组合配置', async t => {
@@ -157,7 +150,11 @@ test('不同用户的公开关注列表独立，保留原始默认值和主动�
     else delete globalThis.localStorage
   })
   const defaults = loadWatchlist('guest')
-  assert.deepEqual(defaults.map(item => item.id), ['5075281354358777856', '4751838302089254401'])
+  assert.deepEqual(defaults, [
+    { id: '5075281354358777856', name: '熬鹰资本' },
+    { id: '4751838302089254401', name: 'Btc星辰' },
+    { id: '5108371059752839168', name: '鎏渊' },
+  ])
   const portfolio = { id: '12345678901234567890', name: '示例组合' }
   assert.equal(saveWatchlist('user:a', [portfolio, portfolio]), true)
   assert.deepEqual(loadWatchlist('user:a'), [portfolio])

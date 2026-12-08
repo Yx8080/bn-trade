@@ -42,6 +42,36 @@ async function account(env, base, user, environment) {
   return { name: user.name, environment, balances, positions: futuresPositions(risk) }
 }
 
+async function positionDetails(env, base, user, query, environment) {
+  const symbols = new Set(query.get('symbols')?.split(',').map(requireFuturesSymbol))
+  if (!symbols.size) return { environment, rows: [] }
+  const includeFunding = query.get('funding') !== '0'
+
+  const [config, marks, intervals] = await Promise.all([
+    binanceRequest(env, base, '/fapi/v1/symbolConfig', { credentials: user }).catch(() => null),
+    includeFunding ? binanceRequest(env, base, '/fapi/v1/premiumIndex').catch(() => null) : null,
+    includeFunding ? binanceRequest(env, base, '/fapi/v1/fundingInfo').catch(() => null) : null,
+  ])
+  const bySymbol = data => new Map(Array.isArray(data)
+    ? data.filter(row => symbols.has(row?.symbol)).map(row => [row.symbol, row]) : [])
+  const configs = bySymbol(config)
+  const fundingMarks = bySymbol(marks)
+  const fundingIntervals = bySymbol(intervals)
+  const rows = [...symbols].map(symbol => {
+    const leverage = configs.get(symbol)?.leverage
+    const mark = fundingMarks.get(symbol)
+    const intervalHours = fundingIntervals.get(symbol)?.fundingIntervalHours
+    const row = { symbol, ...(isAppLeverage(leverage) && { leverage }) }
+    if (mark && Number.isSafeInteger(mark.nextFundingTime) && mark.nextFundingTime > 0
+      && isDecimal(mark.lastFundingRate) && Number.isFinite(Number(mark.lastFundingRate)) && isPositiveDecimal(mark.markPrice)) {
+      row.funding = { rate: mark.lastFundingRate, markPrice: mark.markPrice, nextFundingTime: mark.nextFundingTime,
+        ...(Number.isSafeInteger(intervalHours) && intervalHours > 0 && { intervalHours }) }
+    }
+    return row
+  })
+  return { environment, rows }
+}
+
 export async function getFuturesPositionMode(env, base, user) {
   const config = await binanceRequest(env, base, '/fapi/v1/positionSide/dual', { credentials: user })
   if (typeof config?.dualSidePosition !== 'boolean') throw invalidData()
@@ -72,7 +102,7 @@ async function previewOrderSize(env, base, user, query, environment) {
   const side = query.get('side')
   const positionSide = query.get('positionSide')
   const order = side === null && positionSide === null ? null : { symbol, side, positionSide, price }
-  if (query.get('environment') !== environment) throw new ApiError(409, 'ENVIRONMENT_CHANGED', '请重新连接当前交易环境。')
+  if (query.get('environment') !== environment) throw new ApiError(409, 'ENVIRONMENT_CHANGED', '请刷新当前交易环境。')
   if (!['margin', 'equityPercent'].includes(mode) || !isPositiveDecimal(amount)
     || !['MARKET', 'LIMIT'].includes(type) || !isAppLeverage(leverage) || !isPositiveDecimal(price)
     || (mode === 'equityPercent' && Number(amount) > 100)
@@ -92,7 +122,7 @@ async function previewOrderSize(env, base, user, query, environment) {
 
 function orderParams(input, environment) {
   if (input.environment !== environment) {
-    throw new ApiError(409, 'ENVIRONMENT_CHANGED', '交易环境已变更，请重新连接账户并确认订单。')
+    throw new ApiError(409, 'ENVIRONMENT_CHANGED', '交易环境已变更，请刷新页面并重新确认订单。')
   }
   const { symbol, side, positionSide, type, quantity, price, reduceOnly, leverage, clientOrderId } = input
   requireSymbol(symbol)
@@ -127,6 +157,7 @@ async function route(request, env) {
   const methods = {
     '/api/futures/quote': ['GET'], '/api/futures/session': ['GET'],
     '/api/futures/account': ['GET'], '/api/futures/equity': ['GET'],
+    '/api/futures/position-details': ['GET'],
     '/api/futures/position-mode': ['GET'], '/api/futures/order-size': ['GET'],
     '/api/futures/close-position': ['GET', 'POST'],
     '/api/futures/leverage': ['GET'], '/api/futures/leverage-limit': ['GET'],
@@ -150,6 +181,7 @@ async function route(request, env) {
   if (!user.apiKey || !user.apiSecret) throw new ApiError(503, 'FUTURES_NOT_CONFIGURED', '此账户尚未配置合约密钥。')
   if (pathname === '/api/futures/close-position') return closePosition(request, env, base, user, environment)
   if (pathname === '/api/futures/account') return jsonResponse(await account(env, base, user, environment))
+  if (pathname === '/api/futures/position-details') return jsonResponse(await positionDetails(env, base, user, searchParams, environment))
   if (pathname === '/api/futures/position-mode') {
     return jsonResponse({ environment, mode: await getFuturesPositionMode(env, base, user) })
   }

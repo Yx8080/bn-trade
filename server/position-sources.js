@@ -1,23 +1,47 @@
 import { futuresBase, futuresPositions } from '../worker/futures.js'
-import { units } from '../worker/futures-sizing.js'
+import { decimal, units } from '../worker/futures-sizing.js'
 import { ApiError, apiErrorResponse, binanceRequest, getTradingEnvironment, getTradingUser, invalidData, jsonResponse } from '../worker/trading.js'
 import { classifyFuturesFills } from './other-trades.js'
 import { manualPositionBasis } from './platform-pnl.js'
 import { ledgerIdentity } from './platform-store.js'
+import { historyWeek, readHistoryRange, tradeLookback } from './futures-history-range.js'
+import { readSettledFunding } from './settled-funding.js'
 
 const magnitude = value => value < 0n ? -value : value
 const smaller = (a, b) => a < b ? a : b
-const unmatched = () => ({ sources: [], complete: false, manualOnly: false })
+const unmatched = () => ({ sources: [], complete: false, manualOnly: false, partialClose: null })
 const fillKinds = { manual: 'manual', copy: 'copy', untracked: 'external', unverified: 'unknown' }
+
+function matchesTradeTime(updateTime, tradeTime, display) {
+  // Binance can record the position update one millisecond after the matching fill.
+  return Number.isSafeInteger(updateTime) && (tradeTime === updateTime || (display && tradeTime === updateTime - 1))
+}
+
+function summarizeReductions(asset, changes) {
+  if (!asset) return null
+  let quantity = 0n
+  let realized = 0n
+  for (const { delta, fill } of changes) {
+    if (delta >= 0n) continue
+    if (fill.marginAsset != null && fill.marginAsset !== asset) return null
+    if (typeof fill.realizedPnl !== 'string' || !/^-?\d{1,20}(?:\.\d{1,18})?$/.test(fill.realizedPnl)) return null
+    const negative = fill.realizedPnl.startsWith('-')
+    const amount = units(negative ? fill.realizedPnl.slice(1) : fill.realizedPnl)
+    quantity -= delta
+    realized += negative ? -amount : amount
+  }
+  return { quantity: decimal(quantity), realizedPnl: (realized < 0n ? '-' : '') + decimal(magnitude(realized)), asset,
+    openedAt: changes[0].fill.time }
+}
 
 // A net position has no lot IDs. Reductions can consume any contributor. Keep
 // lower and upper bounds so a source is named only when some of its units must remain.
-export function tracePosition(position, fills) {
+export function tracePosition(position, fills, display = false) {
   const short = String(position.quantity).startsWith('-')
   const direction = short ? 'SHORT' : 'LONG'
   let exposure = units(String(position.quantity).replace(/^-/, ''))
   const leg = fills.filter(fill => fill.symbol === position.symbol && fill.positionSide === position.positionSide)
-  if (!exposure || !leg.length || !Number.isSafeInteger(position.updateTime) || leg[0].time !== position.updateTime
+  if (!exposure || !matchesTradeTime(position.updateTime, leg[0]?.time, display)
     || (position.positionSide === 'SHORT' && !short) || (position.positionSide === 'LONG' && short)) return unmatched()
 
   // Work backwards from the observed quantity to the last flat position or reversal.
@@ -79,7 +103,8 @@ export function tracePosition(position, fills) {
   const active = [...lots.values()].filter(lot => lot.max > 0n)
   const complete = anchored && active.every(lot => lot.min > 0n && lot.source.kind !== 'unknown')
   return { sources: active.filter(lot => lot.min > 0n).map(lot => lot.source), complete,
-    manualOnly: complete && active.length === 1 && active[0].source.kind === 'manual' }
+    manualOnly: complete && active.length === 1 && active[0].source.kind === 'manual',
+    partialClose: anchored ? summarizeReductions(position.marginAsset, changes) : null }
 }
 
 async function readTrades(env, user, symbol, params) {
@@ -102,12 +127,12 @@ function manualAnchorReader(env, user, environment) {
   }
 }
 
-async function resolveLegs(env, user, environment, legs, manualAnchor) {
+async function resolveLegs(env, user, environment, legs, manualAnchor, display = false) {
   const symbol = legs[0].symbol
   const updatedAt = Math.max(...legs.map(p => p.updateTime))
-  const params = updatedAt > 0 && Date.now() - updatedAt >= 7 * 86_400_000 ? { endTime: updatedAt } : {}
+  const params = updatedAt > 0 && Date.now() - updatedAt >= historyWeek ? { endTime: updatedAt } : {}
   const recent = await classifyFuturesFills(env, user, environment, symbol, await readTrades(env, user, symbol, params))
-  const results = legs.map(p => tracePosition(p, recent))
+  const results = legs.map(p => tracePosition(p, recent, display))
   if (results.every(r => r.complete)) return results
 
   // A manual base can predate the recent exchange window. Its recorded first
@@ -124,11 +149,41 @@ async function resolveLegs(env, user, environment, legs, manualAnchor) {
     if (rows.length < 1000 || (recent.length && rows.some(row => row.id === recent[0].id))) {
       if (!history.some(row => row.id === first) || (recent.length && !history.some(row => row.id === recent[0].id))) return results
       const verified = await classifyFuturesFills(env, user, environment, symbol, history)
-      return legs.map((p, i) => results[i].complete ? results[i] : tracePosition(p, verified))
+      return legs.map((p, i) => results[i].complete ? results[i] : tracePosition(p, verified, display))
     }
     cursor = rows.reduce((max, row) => BigInt(row.id) > max ? BigInt(row.id) : max, cursor) + 1n
   }
   return results
+}
+
+async function completePartialCloses(env, user, environment, legs, asOf) {
+  const earliest = asOf - tradeLookback
+  const remaining = new Set(legs.filter(leg => leg.partialClose === null && leg.updateTime >= earliest && leg.updateTime <= asOf))
+  if (!remaining.size) return
+  const symbol = legs[0].symbol
+  const read = (path, params) => binanceRequest(env, futuresBase, path, { credentials: user, params })
+  let end = Math.max(...[...remaining].map(leg => leg.updateTime))
+  let fills = []
+  while (end >= earliest && remaining.size) {
+    const start = Math.max(earliest, end - historyWeek + 1)
+    const rows = await readHistoryRange(read, '/fapi/v1/userTrades', start, end, { symbol })
+    if (rows.some(row => !Number.isSafeInteger(row?.time) || row.time < start || row.time > end)) throw invalidData()
+    if (rows.length) fills = fills.concat(await classifyFuturesFills(env, user, environment, symbol, rows))
+    for (const leg of remaining) {
+      if (leg.updateTime < start) continue
+      const latest = fills.find(fill => fill.positionSide === leg.positionSide)
+      if (!matchesTradeTime(leg.updateTime, latest?.time, true)) {
+        remaining.delete(leg)
+        continue
+      }
+      const { partialClose } = tracePosition(leg, fills, true)
+      if (partialClose) {
+        leg.partialClose = partialClose
+        remaining.delete(leg)
+      }
+    }
+    end = start - 1
+  }
 }
 
 export async function isPlatformManualPosition(env, user, environment, actual) {
@@ -147,8 +202,9 @@ export async function positionSources(request, env) {
     if (!user.apiKey || !user.apiSecret) throw new ApiError(503, 'FUTURES_NOT_CONFIGURED', '当前账户尚未配置合约密钥。')
     const environment = getTradingEnvironment(env)
     const risk = await binanceRequest(env, futuresBase, '/fapi/v3/positionRisk', { credentials: user })
-    const positions = futuresPositions(risk).map(({ symbol, positionSide, quantity, entryPrice, updateTime }) =>
-      ({ symbol, positionSide, quantity, entryPrice, updateTime, sources: [], complete: false }))
+    const asOf = Date.now()
+    const positions = futuresPositions(risk).map(({ symbol, positionSide, quantity, entryPrice, updateTime, marginAsset }) =>
+      ({ symbol, positionSide, quantity, entryPrice, updateTime, marginAsset, sources: [], complete: false, partialClose: null }))
     const symbols = [...new Set(positions.map(p => p.symbol))]
     const manualAnchor = manualAnchorReader(env, user, environment)
     let next = 0
@@ -158,14 +214,21 @@ export async function positionSources(request, env) {
         const symbol = symbols[next++]
         try {
           const legs = positions.filter(p => p.symbol === symbol)
-          const matches = await resolveLegs(env, user, environment, legs, manualAnchor)
-          legs.forEach((row, i) => Object.assign(row, { sources: matches[i].sources, complete: matches[i].complete }))
+          const matches = await resolveLegs(env, user, environment, legs, manualAnchor, true)
+          legs.forEach((row, i) => {
+            const { sources, complete, partialClose } = matches[i]
+            Object.assign(row, { sources, complete, partialClose })
+          })
+          if (!limited) await completePartialCloses(env, user, environment, legs, asOf)
         } catch (error) {
           if (error.status === 429 || error.status === 418) limited = true
         }
       }
     }
     await Promise.all(Array.from({ length: Math.min(3, symbols.length) }, load))
-    return jsonResponse({ environment, positions })
+    const read = (path, params) => binanceRequest(env, futuresBase, path, { credentials: user, params })
+    const settledFunding = limited ? [] : await readSettledFunding(read, positions, asOf).catch(() => [])
+    return jsonResponse({ environment, positions: positions.map(({ marginAsset, ...position }, index) =>
+      ({ ...position, settledFunding: settledFunding[index] ?? null })) })
   } catch (error) { return apiErrorResponse(error) }
 }

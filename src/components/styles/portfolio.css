@@ -111,13 +111,36 @@
   letter-spacing: -0.035em;
   font-variant-numeric: tabular-nums;
 }
-.profit-value + .profit-value {
-  margin-top: 5px;
+.profit-asset + .profit-asset {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid #c1d3c530;
 }
-.profit-value.gain {
+.profit-breakdown {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  margin: 10px 0 0;
+}
+.profit-breakdown div {
+  min-width: 0;
+}
+.profit-breakdown dt {
+  color: #c1d3c5;
+  font-size: 12px;
+}
+.profit-breakdown dd {
+  margin: 3px 0 0;
+  color: #f5faed;
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.profit-card :is(.profit-value, .profit-breakdown dd).gain {
   color: #d8f6a7;
 }
-.profit-value.loss {
+.profit-card :is(.profit-value, .profit-breakdown dd).loss {
   color: #ffbcab;
 }
 .profit-value small,
@@ -134,6 +157,9 @@
   gap: 7px;
   font-size: 12px;
   color: #c1d3c5;
+}
+.profit-caption + .profit-caption {
+  margin-top: 4px;
 }
 .legend-dot,
 .status i {
@@ -239,9 +265,20 @@
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
+.lead-win-rate {
+  flex: 0 0 auto;
+  display: grid;
+  gap: 2px;
+  margin-left: auto;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.lead-win-rate small { color: var(--muted); font-size: 11px; }
+.lead-win-rate strong { font-size: 14px; }
 .external-icon {
   color: #809487;
-  margin-left: auto;
+  flex: 0 0 auto;
   width: 13px;
   height: 13px;
 }

@@ -7,10 +7,10 @@ const futuresProbe = { path: '/fapi/v3/account', field: 'assets' }
 const spotProbe = { path: '/api/v3/account', field: 'balances', params: { omitZeroBalances: 'true' } }
 const marketNames = ['futures', 'spot']
 const bindingPolicy = { credentialStorage: 'memory', identity: 'binance-uid' }
-const validCredential = value => typeof value === 'string' && /^[!-~]{1,256}$/.test(value)
+export const validCredential = value => typeof value === 'string' && /^[!-~]{1,256}$/.test(value)
 const rejected = () => new ApiError(401, 'BINDING_REJECTED', '验证未通过，请核对密钥、交易环境、读取权限和 IP 白名单。')
 const unavailable = () => new ApiError(503, 'BINDING_UNAVAILABLE', '暂时无法验证币安账户，请稍后重试。')
-const limited = () => new ApiError(429, 'BINDING_RATE_LIMITED', '币安验证请求已达限流，请稍后重试。')
+const limited = retryAt => Object.assign(new ApiError(429, 'BINDING_RATE_LIMITED', '币安验证请求已达限流，请稍后重试。'), { retryAt })
 const missingUid = () => new ApiError(403, 'UID_UNAVAILABLE', '币安未返回可验证的账户 UID，请核对当前环境和账户读取权限。')
 const uidMismatch = () => new ApiError(409, 'UID_MISMATCH', '币安账户的身份验证结果不一致，无法建立会话。')
 
@@ -32,7 +32,11 @@ async function verifyMarket(env, base, probe, credentials) {
     if (!Array.isArray(data[probe.field])) return { status: 'unavailable' }
     return { status: 'verified', uid: data.uid }
   } catch (error) {
-    if (error.status === 429 || error.status === 418 || error.code === '-1003') return { status: 'limited' }
+    if (error.status === 429 || error.status === 418 || error.code === '-1003') {
+      const header = error.headers?.['Retry-After']
+      const retryAt = /^\d+$/.test(header) ? Date.now() + Number(header) * 1_000 : Date.parse(header)
+      return { status: 'limited', retryAt: Number.isSafeInteger(retryAt) ? retryAt : 0 }
+    }
     if (['-2014', '-2015', '-1022'].includes(error.code)) return { status: 'rejected' }
     return { status: 'unavailable' }
   }
@@ -48,19 +52,20 @@ export async function verifyAccountIdentity(env, credentials, allowedMarkets = m
   ])
   const verdicts = { futures, spot }
   const markets = allowedMarkets.filter(market => verdicts[market].status === 'verified')
+  const retryAt = Math.max(futures?.retryAt ?? 0, spot.retryAt ?? 0)
   if (!markets.length) {
-    if (allowedMarkets.some(market => verdicts[market].status === 'limited')) throw limited()
+    if (allowedMarkets.some(market => verdicts[market].status === 'limited')) throw limited(retryAt)
     if (allowedMarkets.some(market => verdicts[market].status === 'unavailable')) throw unavailable()
     throw rejected()
   }
 
-  if (spot.status === 'limited') throw limited()
+  if (spot.status === 'limited') throw limited(retryAt)
   if (spot.status === 'unavailable') throw unavailable()
   // binanceRequest retains the exact source text of numeric UIDs.
   if (spot.status !== 'verified' || typeof spot.uid !== 'string' || !/^[1-9]\d{0,19}$/.test(spot.uid)) throw missingUid()
   if (futures?.uid !== undefined && futures.uid !== spot.uid) throw uidMismatch()
   const unavailableMarkets = allowedMarkets.filter(market => ['limited', 'unavailable'].includes(verdicts[market].status))
-  return { issuer: 'live', uid: spot.uid, markets, unavailableMarkets }
+  return { issuer: 'live', uid: spot.uid, markets, unavailableMarkets, retryAt }
 }
 
 export async function accountBinding(request, env) {

@@ -37,17 +37,3 @@ export function reportedPnl(trade: Trade): number | null {
   if (!closing || !(trade.executedQty != null && trade.executedQty > 0)) return null
   return trade.totalPnl != null && Number.isFinite(trade.totalPnl) ? trade.totalPnl : null
 }
-
-export function summarizeReportedPnl(trades: readonly Trade[]) {
-  const totals = new Map<string, { asset: string; pnl: number; count: number }>()
-  for (const trade of trades) {
-    const asset = trade.quoteAsset?.trim()
-    const pnl = reportedPnl(trade)
-    if (!asset || pnl === null) continue
-    const entry = totals.get(asset) ?? { asset, pnl: 0, count: 0 }
-    entry.pnl += pnl
-    entry.count++
-    totals.set(asset, entry)
-  }
-  return [...totals.values()].sort((a, b) => a.asset.localeCompare(b.asset))
-}

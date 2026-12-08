@@ -8,6 +8,9 @@ import { createObservedPositions } from '../server/observed-positions.js'
 import { createMonitorSamplerStore, createMonitorWatchlists } from '../server/monitor-watchlists.js'
 import { createCopySignals } from '../server/copy-signals.js'
 import { createCloseMailStore } from '../server/close-mail-store.js'
+import { createFundingAnomalyStore } from '../server/funding-anomaly-store.js'
+import { createMarketWatchlist } from '../server/market-watchlist.js'
+import { createOkxLeadStore } from '../server/okx-lead-store.js'
 
 export function createLocalOrderDb(filename) {
   const database = new DatabaseSync(filename)
@@ -18,6 +21,20 @@ export function createLocalOrderDb(filename) {
   database.exec('BEGIN IMMEDIATE')
   try {
     database.exec(schema)
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('observed_trades') WHERE name='observed_at'").get()) {
+      database.exec('ALTER TABLE observed_trades ADD COLUMN observed_at INTEGER')
+    }
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('copy_signals') WHERE name='published_at'").get()) {
+      database.exec('ALTER TABLE copy_signals ADD COLUMN published_at INTEGER')
+    }
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('copy_signals') WHERE name='lead_price'").get()) {
+      database.exec('ALTER TABLE copy_signals ADD COLUMN lead_price TEXT')
+    }
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('copy_strategies') WHERE name='signal_wake_queued'").get()) {
+      database.exec('ALTER TABLE copy_strategies ADD COLUMN signal_wake_queued INTEGER NOT NULL DEFAULT 0')
+    }
+    database.exec(`CREATE INDEX IF NOT EXISTS copy_signals_by_publication ON copy_signals(portfolio_id, published_at)
+      WHERE kind='open' AND published_at IS NOT NULL`)
     if (database.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='smart_money_bridge_pairings'").get()) {
       database.exec(`UPDATE monitor_watchlists AS w
         SET portfolio_ids = (
@@ -68,9 +85,12 @@ export function createLocalOrderDb(filename) {
     accounts,
     copy: createCopyStore(database),
     closeMail: createCloseMailStore(database),
+    fundingAnomalies: createFundingAnomalyStore(database),
     copySignals: createCopySignals(database),
     monitorSampler: createMonitorSamplerStore(database),
     monitorWatchlists: createMonitorWatchlists(database),
+    okxLeads: createOkxLeadStore(database),
+    marketWatchlist: createMarketWatchlist(database),
     observedTrades: createObservedTrades(database),
     observedPositions: createObservedPositions(database),
     platform,

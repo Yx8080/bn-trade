@@ -95,6 +95,41 @@ test('market orders apply both lot grids, enforce mark minimum on opens and use 
   assert.equal(infoRequests, 1)
 })
 
+test('delayed entries use IOC at a protected tick and skip unacceptable quotes or expired signals before submission', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 })
+  const limitMarket = { ...market, orderTypes: ['MARKET', 'LIMIT'], filters: [...market.filters,
+    { filterType: 'PRICE_FILTER', tickSize: '0.3', minPrice: '0.3', maxPrice: '1000000' }] }
+  let askPrice = '101'
+  let expireDuringRead = false
+  const submitted = []
+  const client = exchange((url, init) => {
+    if (url.pathname === '/fapi/v1/exchangeInfo') return Response.json({ symbols: [limitMarket] })
+    if (url.pathname === '/fapi/v1/ticker/bookTicker') {
+      if (expireDuringRead) t.mock.timers.setTime(Date.now() + 2_000)
+      return Response.json({ symbol: 'BTCUSDT', askPrice, bidPrice: '99.6' })
+    }
+    if (url.pathname === '/fapi/v1/premiumIndex') return Response.json({ symbol: 'BTCUSDT', markPrice: '100' })
+    assert.equal(url.pathname, '/fapi/v1/order')
+    assert.equal(init.method, 'POST')
+    const params = new URLSearchParams(init.body)
+    submitted.push([params.get('side'), params.get('price'), params.get('type'), params.get('timeInForce')])
+    return Response.json({ symbol: 'BTCUSDT', clientOrderId: params.get('newClientOrderId'), orderId: exchangeId,
+      side: params.get('side'), positionSide: 'BOTH', type: 'LIMIT', timeInForce: 'IOC', status: 'EXPIRED', executedQty: '0', avgPrice: '0' })
+  })
+  const entry = { leadPrice: '100.03', maxSlippagePercent: 0.5, deadline: Date.now() + 1_000 }
+  const open = (side, id) => client.open('BTCUSDT', side, 10, id, undefined, 'notional', undefined, entry)
+  await assert.rejects(open('LONG', 'protected-long'), { code: 'COPY_PRICE_OUTSIDE_LIMIT', definite: true })
+  assert.deepEqual(submitted, [])
+  askPrice = '100.5'
+  const result = await open('LONG', 'protected-long')
+  assert.equal(result.status, 'EXPIRED')
+  assert.equal(result.executedQty, '0')
+  await open('SHORT', 'protected-short')
+  expireDuringRead = true
+  await assert.rejects(open('LONG', 'protected-expired'), { code: 'COPY_SIGNAL_EXPIRED', definite: true })
+  assert.deepEqual(submitted, [['BUY', '100.5', 'LIMIT', 'IOC'], ['SELL', '99.6', 'LIMIT', 'IOC']])
+})
+
 test('network failures, duplicate responses and incomplete receipts remain lookup-only', async () => {
   for (const [reply, definite] of [
     [() => Response.json({ code: -1013, msg: 'Invalid quantity' }, { status: 400 }), true],

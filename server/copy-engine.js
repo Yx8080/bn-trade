@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { isUsdtSymbol } from '../worker/trading.js'
-import { copySignalHistory, copySignalOverlap } from './copy-signals.js'
+import { copySignalDisclosureWindow, copySignalHistory, copySignalOverlap } from './copy-signals.js'
 
 const freshnessMs = 30_000
+const expectedEntrySkips = new Set(['COPY_SIGNAL_EXPIRED', 'COPY_PRICE_OUTSIDE_LIMIT', 'COPY_INVALID_LEAD_PRICE'])
 const catchupSpanMs = 3_600_000
 const running = new WeakSet()
 const terminal = new Set(['FILLED', 'CANCELED', 'REJECTED', 'EXPIRED', 'EXPIRED_IN_MATCH'])
@@ -41,6 +42,10 @@ async function tick(state, exchange, save, now, readSignals) {
   state.retryAt = 0
   const wallStart = Date.now()
   const currentTime = () => now + Math.max(0, Date.now() - wallStart)
+  const lateEntry = state.config.lateEntry
+  const entryAge = lateEntry ? lateEntry.maxDelaySeconds * 1000 : freshnessMs
+  const expiredOpening = '带单成交已超过 ' + entryAge / 1000 + ' 秒开仓时限。'
+  const expired = time => currentTime() - time > entryAge
   const errors = []
   state.openedAfter ??= state.since
   initializeFeeds(state)
@@ -56,9 +61,14 @@ async function tick(state, exchange, save, now, readSignals) {
     state.unrealizedAt = flat ? currentTime() : null
   }
 
-  function log(message) {
-    state.events.unshift({ time: currentTime(), message })
+  function log(message, signal) {
+    state.events.unshift({ time: currentTime(), message, ...(signal && { signal }) })
     state.events.length = Math.min(state.events.length, 80)
+  }
+
+  function skipOpen({ symbol, direction, portfolioId, time, publishedAt }, reason) {
+    log(symbol + ' ' + (direction === 'LONG' ? '多仓' : '空仓') + '，跳过跟单。' + reason,
+      { portfolioId, time, publishedAt })
   }
 
   function problem(message) {
@@ -92,7 +102,8 @@ async function tick(state, exchange, save, now, readSignals) {
     const qty = Number(ack?.executedQty)
     const price = Number(ack?.avgPrice)
     if (!ack || ack.symbol !== pending.symbol || ack.clientOrderId !== pending.clientOrderId
-      || ack.side !== (buying ? 'BUY' : 'SELL') || ack.type !== 'MARKET'
+      || ack.side !== (buying ? 'BUY' : 'SELL') || ack.type !== (pending.orderType ?? 'MARKET')
+      || (pending.orderType === 'LIMIT' && ack.timeInForce !== 'IOC')
       || (ack.positionSide ?? 'BOTH') !== positionSide
       || typeof ack.orderId !== 'string' || !/^\d+$/.test(ack.orderId)
       || (pending.orderId && ack.orderId !== pending.orderId)
@@ -136,8 +147,10 @@ async function tick(state, exchange, save, now, readSignals) {
       }
     }
     if (pending.applied !== qty || pending.status !== ack.status) {
-      log(pending.symbol + ' ' + (pending.kind === 'open' ? '开仓' : '仅减仓平仓')
-        + ' ' + ack.status + '，累计成交 ' + ack.executedQty + '。')
+      const action = pending.orderType === 'LIMIT' ? 'IOC 限价开仓' : pending.kind === 'open' ? '开仓' : '仅减仓平仓'
+      const result = pending.orderType === 'LIMIT' && !qty && terminal.has(ack.status)
+        ? '未成交，订单已结束。' : ack.status + '，累计成交 ' + ack.executedQty + '。'
+      log(pending.symbol + ' ' + action + ' ' + result, pending.leadSignal)
     }
     pending.applied = qty
     pending.status = ack.status
@@ -150,17 +163,21 @@ async function tick(state, exchange, save, now, readSignals) {
     }
   }
 
-  async function submit(kind, symbol, direction, positionSide, portfolioId, signalTime, manualBase) {
+  async function submit(kind, symbol, direction, positionSide, portfolioId, signal, manualBase) {
     const key = positionKey({ symbol, positionSide })
     const position = owned(symbol, positionSide)
     const shared = position?.shared ?? manualBase
     const guard = shared || positionSide !== 'BOTH' || !position
       ? { positionSide, ...(!position && !manualBase ? { flat: true } : { actual: account.get(key), lastOrderId: shared?.lastOrderId }) }
       : undefined
+    const limitEntry = signal && lateEntry ? {
+      leadPrice: signal.leadPrice, maxSlippagePercent: lateEntry.maxSlippagePercent, deadline: signal.time + entryAge,
+    } : undefined
     const pending = {
       kind, symbol, direction, positionSide, portfolioId, clientOrderId: randomUUID(), baseQuantity: position?.quantity ?? 0,
       baseEntryPrice: position?.entryPrice ?? 0, baseEntries: position?.entries ?? 0,
-      signalTime: position?.signalTime ?? signalTime, time: currentTime(),
+      signalTime: position?.signalTime ?? signal?.time, time: currentTime(),
+      ...(limitEntry && { orderType: 'LIMIT', leadSignal: { portfolioId, time: signal.time, publishedAt: signal.publishedAt } }),
       ...(shared && { shared: { ...shared } }),
     }
     state.pending = pending
@@ -170,12 +187,13 @@ async function tick(state, exchange, save, now, readSignals) {
     try {
       ack = kind === 'open'
         ? await exchange.open(symbol, direction, state.config.amount, pending.clientOrderId,
-          state.config.leverage ?? undefined, state.config.sizingMode ?? 'notional', guard)
+          state.config.leverage ?? undefined, state.config.sizingMode ?? 'notional', guard, limitEntry)
         : await exchange.close(symbol, direction, pending.baseQuantity, pending.clientOrderId, guard)
     } catch (error) {
       if (error?.definite === true) state.pending = null
       invalidatePnl()
-      exchangeProblem(symbol + (state.pending ? ' 订单待核对。' : ' '), error)
+      if (limitEntry && error?.definite && expectedEntrySkips.has(error.code)) skipOpen(signal, describe(error))
+      else exchangeProblem(symbol + (state.pending ? ' 订单待核对。' : ' '), error)
       persist()
       return
     }
@@ -287,7 +305,7 @@ async function tick(state, exchange, save, now, readSignals) {
     const pending = state.pending?.portfolioId === portfolioId ? state.pending : null
     const managing = Boolean(positions.length || pending)
     if (!state.enabled && !managing) return
-    const earliest = now - (managing ? copySignalHistory : freshnessMs)
+    const earliest = now - (managing ? copySignalHistory : entryAge)
     if (managing && feed.since < earliest) {
       for (const position of positions) position.historyGap = true
       if (pending?.kind === 'open') pending.historyGap = true
@@ -295,29 +313,48 @@ async function tick(state, exchange, save, now, readSignals) {
     if (positions.some(p => p.historyGap) || pending?.historyGap) {
       problem('组合 ' + portfolioId + ' 超出可核对的公开成交窗口，部分平仓信号可能缺失。请在币安核对现有仓位。')
     }
-    const start = Math.max(feed.floor, feed.since - (feed.catchupSpan ? 0 : copySignalOverlap), earliest)
+    const overlap = managing ? copySignalDisclosureWindow : copySignalOverlap
+    const start = Math.max(feed.floor, feed.since - (feed.catchupSpan ? 0 : overlap), earliest)
     const latest = managing ? Math.min(now, Math.max(feed.since, earliest) + (feed.catchupSpan ?? catchupSpanMs)) : now
+    // Keep the full freshness window available for fills that appear after the cursor has advanced.
+    const readStart = state.enabled && !feed.catchupSpan ? Math.min(start, Math.max(feed.floor, now - entryAge)) : start
+    const openings = state.enabled ? {
+      start: readStart, now, expiredThrough: now - entryAge - 1,
+      publishedAfter: feed.lateCheckedAt ?? Math.max(state.openedAfter, now - freshnessMs),
+      openedAfter: state.openedAfter,
+    } : undefined
     try {
-      const sample = await readSignals(portfolioId, start, latest)
+      const sample = await readSignals(portfolioId, start, latest, openings)
       if (!sample) return
       const signals = Array.isArray(sample) ? sample : sample.signals
       const until = Array.isArray(sample) ? latest : sample.through
-      if (!Array.isArray(sample) && until <= feed.since) return
       if (!Array.isArray(signals) || signals.some(s => !s || typeof s.id !== 'string' || !s.id
         || !Number.isSafeInteger(s.time) || typeof s.symbol !== 'string'
         || !['open', 'close'].includes(s.kind) || !['LONG', 'SHORT'].includes(s.direction))) {
         throw Error('带单成交格式无效。')
       }
+      if (openings && Array.isArray(sample.late)) {
+        const seen = new Set(feed.seen)
+        for (const signal of sample.late) {
+          if (seen.has(signal.id)) continue
+          seen.add(signal.id)
+          feed.seen.push(signal.id)
+          skipOpen({ ...signal, portfolioId }, expiredOpening)
+        }
+        feed.lateCheckedAt = now
+      }
+      if (until < feed.since) return
       if (sample.recoveredAt > (feed.monitorRecoveryAt ?? 0)) {
         feed.openedAfter = Math.max(feed.openedAfter, sample.recoveredAt)
         feed.monitorRecoveryAt = sample.recoveredAt
       }
       if (now - feed.since > freshnessMs || feed.recovering) {
+        if (until === feed.since) return
         feed.openedAfter = Math.max(feed.openedAfter, now)
         feed.recovering = accountFailed
       }
-      return { feed, start, until, signals: signals
-        .filter(s => s.time >= start && s.time > feed.floor && s.time <= until && isUsdtSymbol(s.symbol))
+      return { feed, start: readStart, until, signals: signals
+        .filter(s => s.time >= readStart && s.time > feed.floor && s.time <= until && isUsdtSymbol(s.symbol))
         .map(s => ({ ...s, portfolioId })) }
     } catch (error) {
       feed.recovering = true
@@ -333,6 +370,12 @@ async function tick(state, exchange, save, now, readSignals) {
     const signals = batches.flatMap(batch => batch.signals)
       .sort((a, b) => a.time - b.time || Number(a.kind === 'open') - Number(b.kind === 'open'))
     const seenByFeed = new Map(batches.map(({ feed }) => [feed, new Set(feed.seen)]))
+    const closingTimes = new Map()
+    if (lateEntry) {
+      for (const signal of signals) {
+        if (signal.kind === 'close') closingTimes.set(signal.portfolioId + '/' + signal.symbol + '/' + signal.direction, signal.time)
+      }
+    }
     for (const signal of signals) {
       const { portfolioId, symbol, direction, time } = signal
       const feed = state.feeds[portfolioId]
@@ -356,55 +399,86 @@ async function tick(state, exchange, save, now, readSignals) {
         }
         continue
       }
-      if (time <= Math.max(state.openedAfter, feed.openedAfter, feed.exitBarriers[directionKey] ?? 0)
-        || currentTime() - time > freshnessMs
-        || !state.enabled || state.pending || state.retryAt || accountFailed || position?.exit || position?.historyGap) continue
+      let reason
+      if (expired(time)) reason = expiredOpening
+      else if (time <= Math.max(state.openedAfter, feed.openedAfter)) reason = '成交早于策略启用或恢复时间。'
+      else if (time <= Math.max(feed.exitBarriers[directionKey] ?? 0, closingTimes.get(portfolioId + '/' + directionKey) ?? 0)) {
+        reason = '公开成交中已有同方向的平仓信号。'
+      } else if (lateEntry && (typeof signal.leadPrice !== 'string' || !Number.isFinite(Number(signal.leadPrice)) || Number(signal.leadPrice) <= 0)) {
+        reason = '带单成交价无法核实。'
+      } else if (!state.enabled) reason = '策略已暂停新开仓。'
+      else if (state.pending) reason = '上一笔订单仍待核实。'
+      else if (state.retryAt || accountFailed) reason = '账户检查暂不可用。'
+      else if (position?.exit || position?.historyGap) reason = '该仓位正在退出或成交历史待核实。'
+      if (reason) {
+        skipOpen(signal, reason)
+        continue
+      }
       const sameSymbol = state.positions.some(p => p.symbol === symbol)
       if (position) {
         if (position.portfolioId !== portfolioId) {
-          log(symbol + ' 已由组合 ' + position.portfolioId + ' 持仓，跳过组合 ' + portfolioId + ' 的开仓。')
+          skipOpen(signal, '该仓位已由组合 ' + position.portfolioId + ' 跟单。')
           continue
         }
-        if (position.direction !== direction || state.config.repeat !== 'fixed' || position.entries >= state.config.maxEntries) continue
+        if (position.direction !== direction || state.config.repeat !== 'fixed' || position.entries >= state.config.maxEntries) {
+          skipOpen(signal, position.direction !== direction ? '已有反向跟单仓位。'
+            : state.config.repeat === 'first' ? '策略只跟首笔开仓。' : '已达到该仓位的开仓次数上限。')
+          continue
+        }
       } else if (!sameSymbol && new Set(state.positions.map(p => p.symbol)).size >= state.config.maxPositions) {
+        skipOpen(signal, '已达到跟单持仓数量上限。')
         continue
       }
       await readAccount()
-      if (!account || state.retryAt || currentTime() - time > freshnessMs) continue
+      if (!account || state.retryAt || expired(time)) {
+        skipOpen(signal, !account || state.retryAt ? '账户检查失败。' : expiredOpening)
+        continue
+      }
       const positionSide = accountMode === 'hedge' ? direction : 'BOTH'
       const key = positionKey({ symbol, positionSide })
-      if (time <= Math.max(feed.exitBarriers[key] ?? 0, state.exitBarriers[key] ?? 0)) continue
+      if (time <= Math.max(feed.exitBarriers[key] ?? 0, state.exitBarriers[key] ?? 0)) {
+        skipOpen(signal, '已有更新的平仓或退出记录。')
+        continue
+      }
       // If the exchange mode changed during this tick, reconcile the old leg first.
-      if (sameSymbol && (position ? positionKey(position) !== key : positionSide === 'BOTH')) continue
+      if (sameSymbol && (position ? positionKey(position) !== key : positionSide === 'BOTH')) {
+        skipOpen(signal, '账户持仓模式待核对。')
+        continue
+      }
       if (position && !matches(position, account.get(key))) {
         releasePosition(position)
+        skipOpen(signal, '账户仓位与跟单成交不符。')
         continue
       }
       if (position && state.config.stopLoss > 0 && strategyPnl(position) <= -state.config.stopLoss) {
         requestExit(position, currentTime(), '单仓浮亏已达 ' + state.config.stopLoss + ' USDT 止损线')
         await exitIfPossible(position)
+        skipOpen(signal, '该仓位已触发止损。')
         continue
       }
       let manualBase
       const existing = account.get(key)
       if (!position && existing) {
         if (state.config.manualPositionPolicy !== 'add' || existing.direction !== direction) {
-          log(symbol + ' 已有' + (existing.direction === direction ? '同向' : '反向') + '仓位，跳过本次跟单。')
+          skipOpen(signal, '账户已有' + (existing.direction === direction ? '同向' : '反向') + '仓位。')
           continue
         }
         try {
           if (!await exchange.isPlatformManualPosition(existing)) {
-            log(symbol + ' 未能确认现有仓位全部来自平台手动下单，跳过本次跟单。')
+            skipOpen(signal, '现有仓位来源待核实。')
             continue
           }
         } catch (error) {
           exchangeProblem(symbol + ' 无法核对手动仓位来源，跳过本次跟单。', error)
           continue
         }
-        if (currentTime() - time > freshnessMs) continue
+        if (expired(time)) {
+          skipOpen(signal, expiredOpening)
+          continue
+        }
         manualBase = { manualQuantity: existing.quantity, accountEntryPrice: existing.entryPrice }
       }
-      await submit('open', symbol, direction, positionSide, portfolioId, time, manualBase)
+      await submit('open', symbol, direction, positionSide, portfolioId, signal, manualBase)
     }
     for (const { feed, start, until } of batches) {
       feed.since = Math.max(feed.since, until)
@@ -442,7 +516,7 @@ async function tick(state, exchange, save, now, readSignals) {
   }
   state.since = Math.min(...Object.values(state.feeds).map(feed => feed.since))
   for (const [symbol, time] of Object.entries(state.exitBarriers)) {
-    if (time < now - freshnessMs) delete state.exitBarriers[symbol]
+    if (time < now - entryAge) delete state.exitBarriers[symbol]
   }
   state.error = errors.join(' ')
   persist()

@@ -115,6 +115,64 @@ test('account reports wallet, available balance and exchange-valued open positio
   })
 })
 
+test('position details batch the signed leverage and public funding reads for the requested symbols', async () => {
+  const settlement = 1796126400000
+  const dated = 'BTCUSDT_270326'
+  const paths = []
+  const env = { ...config, fetchBinance: (url, init) => {
+    assert.equal(init.method, 'GET')
+    paths.push(url.pathname)
+    if (url.pathname === '/fapi/v1/symbolConfig') {
+      assert.equal(verifySignature(url, init, users[1]).has('symbol'), false)
+      return Response.json([{ symbol: 'BTCUSDT', leverage: 100 }, { symbol: 'BTCUSDC', leverage: 25 },
+        { symbol: dated, leverage: 10 }, { symbol: 'ETHUSDT', leverage: 50 }])
+    }
+    assert.equal(url.search, '')
+    assert.equal(init.headers.has('X-MBX-APIKEY'), false)
+    if (url.pathname === '/fapi/v1/premiumIndex') {
+      return Response.json([
+        { symbol: 'BTCUSDT', markPrice: '65000', lastFundingRate: '0.00010000', nextFundingTime: settlement },
+        { symbol: 'BTCUSDC', markPrice: '64999', lastFundingRate: '-0.00020000', nextFundingTime: settlement + 3600000 },
+        { symbol: dated, markPrice: '65020', lastFundingRate: '0.00000000', nextFundingTime: 0 },
+      ])
+    }
+    assert.equal(url.pathname, '/fapi/v1/fundingInfo')
+    return Response.json([{ symbol: 'BTCUSDT', fundingIntervalHours: 4 }, { symbol: 'BTCUSDC', fundingIntervalHours: 1 }])
+  } }
+  const query = 'position-details?symbols=BTCUSDT,BTCUSDT,BTCUSDC,' + dated
+  assert.equal((await send(query, null, undefined, env)).status, 401)
+  assert.deepEqual(await (await send('position-details', users[1], undefined, env)).json(), { environment: 'live', rows: [] })
+  assert.equal(paths.length, 0)
+  const result = await send(query, users[1], undefined, env)
+  assert.equal(result.headers.get('Cache-Control'), 'no-store')
+  assert.deepEqual(await result.json(), { environment: 'live', rows: [
+    { symbol: 'BTCUSDT', leverage: 100, funding: { rate: '0.00010000', markPrice: '65000', nextFundingTime: settlement, intervalHours: 4 } },
+    { symbol: 'BTCUSDC', leverage: 25, funding: { rate: '-0.00020000', markPrice: '64999', nextFundingTime: settlement + 3600000, intervalHours: 1 } },
+    { symbol: dated, leverage: 10 },
+  ] })
+  assert.deepEqual(paths.sort(), ['/fapi/v1/fundingInfo', '/fapi/v1/premiumIndex', '/fapi/v1/symbolConfig'])
+})
+
+test('failed funding and leverage reads leave available position details intact', async () => {
+  const symbol = 'BTCUSDT'
+  const funding = { rate: '0.00000000', markPrice: '65000', nextFundingTime: 1796126400000 }
+  const responses = new Map([
+    ['/fapi/v1/symbolConfig', [{ symbol, leverage: 100 }]],
+    ['/fapi/v1/premiumIndex', [{ symbol, markPrice: funding.markPrice, lastFundingRate: funding.rate, nextFundingTime: funding.nextFundingTime }]],
+    ['/fapi/v1/fundingInfo', []],
+  ])
+  const read = async (failed, expected) => {
+    const env = { ...config, fetchBinance: url => failed.includes(url.pathname)
+      ? new Response(null, { status: 503 }) : Response.json(responses.get(url.pathname)) }
+    const result = await send('position-details?symbols=' + symbol, users[0], undefined, env)
+    assert.equal(result.status, 200)
+    assert.deepEqual((await result.json()).rows, [expected])
+  }
+  await read(['/fapi/v1/fundingInfo'], { symbol, leverage: 100, funding })
+  await read(['/fapi/v1/symbolConfig'], { symbol, funding })
+  await read(['/fapi/v1/premiumIndex'], { symbol, leverage: 100 })
+})
+
 test('current position mode is a signed read for the selected account and environment, including when it has no positions', async t => {
   const upstream = t.mock.method(globalThis, 'fetch', (url, init) => {
     assert.equal(init.method, 'GET')

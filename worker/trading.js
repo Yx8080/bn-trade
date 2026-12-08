@@ -86,7 +86,7 @@ export async function getTradingUser(request, env) {
     const user = configuredUsers(env.BINANCE_FUTURES_USERS).get(token)
     if (user) return env.verifyConfiguredUser ? env.verifyConfiguredUser(user, request) : user
   }
-  throw new ApiError(401, 'UNAUTHORIZED', '请重新连接币安账户。')
+  throw new ApiError(401, 'UNAUTHORIZED', '交易授权已失效，请刷新工作台。')
 }
 
 export function getTradingUserById(env, id) {
@@ -152,7 +152,7 @@ export async function readOrderJson(request) {
 
 const encoder = new TextEncoder()
 
-async function sign(params, secret) {
+export async function binanceSignature(params, secret) {
   const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
   const digest = await crypto.subtle.sign('HMAC', key, encoder.encode(params.toString()))
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
@@ -179,13 +179,17 @@ export function orderResult(data, symbol, clientOrderId, submitted) {
 const exchangeTimeoutMs = 12_000
 
 export async function binanceRequest(env, base, path, { method = 'GET', params = {}, credentials, order = false } = {}) {
+  if (method === 'GET' && env.readBinanceWs) {
+    const result = await env.readBinanceWs(base, path, params, credentials)
+    if (result !== undefined) return result
+  }
   const url = new URL(path, base)
   const fields = new URLSearchParams(params)
   const headers = new Headers({ Accept: 'application/json' })
   if (credentials) {
     fields.set('recvWindow', '5000')
     fields.set('timestamp', String(Date.now()))
-    fields.set('signature', await sign(fields, credentials.apiSecret))
+    fields.set('signature', await binanceSignature(fields, credentials.apiSecret))
     headers.set('X-MBX-APIKEY', credentials.apiKey)
   }
   if (method === 'GET') url.search = fields.toString()
@@ -202,7 +206,7 @@ export async function binanceRequest(env, base, path, { method = 'GET', params =
     const text = await response.text()
     try {
       payload = JSON.parse(text, (key, value, context) =>
-        (key === 'orderId' || key === 'id' || key === 'uid') && typeof value === 'number' ? context.source : value)
+        (key === 'orderId' || key === 'id' || key === 'uid' || key === 'tranId') && typeof value === 'number' ? context.source : value)
     } catch { /* Non-JSON gateway responses retain their HTTP status below. */ }
   } catch {
     if (order) throw unknownOrder()
@@ -262,7 +266,7 @@ export async function setFuturesLeverage(env, base, user, symbol, leverage) {
   }
 }
 
-export async function submitFuturesOrder(env, base, user, params, leverage, preflight) {
+export async function submitFuturesOrder(env, base, user, params, leverage, preflight, { deadline, beforeSend } = {}) {
   const identity = [getTradingEnvironment(env), user.id, params.symbol]
   const owner = params.newClientOrderId
   const key = JSON.stringify(identity)
@@ -271,6 +275,14 @@ export async function submitFuturesOrder(env, base, user, params, leverage, pref
     error.definite = true
     return error
   }
+  function checkDeadline() {
+    if (deadline != null && Date.now() > deadline) {
+      const error = new ApiError(409, 'COPY_SIGNAL_EXPIRED', '带单成交已超过开仓时限。')
+      error.definite = true
+      throw error
+    }
+  }
+  checkDeadline()
   if (sendingFuturesOrders.has(key)) throw busy()
   const now = Date.now()
   const expiresAt = now + 60_000
@@ -297,10 +309,13 @@ export async function submitFuturesOrder(env, base, user, params, leverage, pref
       } catch (error) { error.definite = true; throw error }
       if (Date.now() + 2 * exchangeTimeoutMs >= expiresAt) throw busy()
     }
+    checkDeadline()
     if (leverage !== undefined) await setFuturesLeverage(env, base, user, params.symbol, leverage)
+    checkDeadline()
     // A suspended process must not send its order after another owner can
     // acquire the symbol. Leave time for the entire exchange request.
     if (Date.now() + exchangeTimeoutMs >= expiresAt) throw busy()
+    beforeSend?.()
     return await binanceRequest(env, base, '/fapi/v1/order', { method: 'POST', params, credentials: user, order: true })
   } finally {
     sendingFuturesOrders.delete(key)

@@ -12,7 +12,7 @@ hook.deregister()
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
 
-function fixture(t, onRequest) {
+function fixture(t, onRequest, onPnl = () => ({ assets: [], excludedCloses: 0, closedPositions: [] })) {
   const timers = new Map()
   let sequence = 0
   const original = Object.getOwnPropertyDescriptor(globalThis, 'window')
@@ -25,6 +25,7 @@ function fixture(t, onRequest) {
     const url = new URL(target, 'http://localhost')
     const body = init.body && JSON.parse(init.body)
     calls.push({ path: url.pathname, params: url.searchParams, body })
+    if (url.pathname === '/api/monitor/position-pnl') return Response.json(onPnl(body))
     return onRequest(url.pathname, url.searchParams, body)
   })
   const history = usePortfolioHistory([{ id: '123', name: '组合' }])
@@ -42,68 +43,96 @@ function fixture(t, onRequest) {
   } }
 }
 
-const row = observedId => ({ observedId, symbol: 'BTCUSDT', side: 'BUY', positionSide: 'LONG',
-  executedQty: 1, orderTime: 1, orderUpdateTime: 1 })
+const row = groupId => ({ groupId, symbol: 'BTCUSDT', positionSide: 'LONG', status: 'open', revision: 1, updatedAt: 1 })
 const status = (lastSuccessAt, lastPositionChangeAt = null) => Response.json({ portfolios: [{
   portfolioId: '123', startedAt: Date.now(), lastSuccessAt, lastPositionChangeAt, error: '',
 }] })
 
-test('默认窗口跨日滚动 24 小时，翻页沿用原查询范围，手动搜索使用固定北京时间日期', async t => {
-  const day = 86_400_000
-  let now = Date.parse('2026-11-26T23:59:58+08:00')
-  const initial = now
-  let receivedAt = null
-  t.mock.method(Date, 'now', () => now)
-  const { history, calls, tick } = fixture(t, (path, params) => {
-    if (path === '/api/monitor/status') return status(receivedAt)
-    if (params.has('cursor')) return Response.json({ list: [], total: 3 })
-    const records = [
-      { ...row('recent'), orderUpdateTime: initial },
-      { ...row('boundary'), orderUpdateTime: initial - day },
-      { ...row('expired'), orderUpdateTime: initial - day - 1 },
-    ].filter(record => record.orderUpdateTime >= Number(params.get('startTime')) &&
-      record.orderUpdateTime <= Number(params.get('endTime')))
-    return Response.json({ list: records, total: records.length, cursor: 'sqlite-snapshot' })
+test('首屏自动续读保持实时刷新，滚动后保留当前查询结果', async t => {
+  const now = Date.now()
+  let observedAt = 1
+  const { history, tick } = fixture(t, (path, params) => {
+    if (path === '/api/monitor/status') return status(observedAt)
+    const cursor = params.get('cursor')
+    const trade = cursor ? `older-${cursor}` : `latest-${observedAt}`
+    return Response.json({ list: [{ ...row(trade), updatedAt: now }], total: 3,
+      cursor: cursor === 'second' ? undefined : cursor === 'first' ? 'second' : 'first' })
   })
-  const bounds = () => {
-    const { params } = calls.findLast(call => call.path.endsWith('/trades'))
-    return [Number(params.get('startTime')), Number(params.get('endTime')), params.get('cursor')]
-  }
+
   history.start()
   await settle()
-  assert.deepEqual(bounds(), [initial - day, initial, null])
-  assert.deepEqual(history.tradeRecords.value.map(r => r.observedId), ['recent', 'boundary'])
-  now += 8_000
-  await tick()
-  assert.equal(history.today.value, '2026-11-27')
-  assert.equal(history.startDate.value, '2026-11-26')
-  assert.deepEqual(history.tradeRecords.value.map(r => r.observedId), ['recent'])
-  history.loadMore()
+  history.loadMore('', false)
   await settle()
-  assert.deepEqual(bounds(), [initial - day, initial, 'sqlite-snapshot'])
-  history.search()
-  await settle()
-  const manual = [Date.parse('2026-11-26T00:00:00+08:00'), Date.parse('2026-11-27T23:59:59.999+08:00'), null]
-  assert.deepEqual(bounds(), manual)
-  now += day
-  receivedAt = now
-  await tick()
-  assert.deepEqual(bounds(), manual)
-  history.showRecent()
-  await settle()
-  assert.deepEqual(bounds(), [now - day, now, null])
   assert.equal(history.pinned.value, false)
+  assert.equal(history.positionGroups.value.length, 2)
+
+  observedAt = 2
+  await tick()
+  assert.deepEqual(history.positionGroups.value.map(row => row.groupId), ['latest-2'])
+  history.loadMore('', true)
+  await settle()
+  observedAt = 3
+  await tick()
+  assert.equal(history.pinned.value, true)
+  assert.deepEqual(history.positionGroups.value.map(row => row.groupId), ['latest-2', 'older-first'])
 })
 
-test('页面只读取状态和成交，换查询范围后丢弃旧的请求结果', async t => {
+test('默认只分页读取未平仓且不限日期，切换仓位状态后从第一页查询', async t => {
+  let now = Date.parse('2026-12-03T15:00:00+08:00')
+  const initial = now
+  const archivedOpen = { ...row('older-open'), updatedAt: now - 7 * 86_400_000 }
+  const closed = { ...row('closed'), status: 'closed', updatedAt: now }
+  const unmatched = { ...row('unmatched'), status: 'unmatched', updatedAt: now }
+  t.mock.method(Date, 'now', () => now)
+  const { history, calls } = fixture(t, (path, params) => {
+    if (path === '/api/monitor/status') return status(null)
+    if (params.get('status') === 'open') {
+      return params.has('cursor') ? Response.json({ list: [archivedOpen], total: 2 })
+        : Response.json({ list: [{ ...row('newer-open'), updatedAt: initial }], total: 2, cursor: 'sqlite-snapshot' })
+    }
+    const list = params.has('status') ? [params.get('status') === 'closed' ? closed : unmatched] : [closed, unmatched, archivedOpen]
+    return Response.json({ list, total: list.length })
+  })
+  const currentQuery = () => {
+    const { params } = calls.findLast(call => call.path.endsWith('/position-groups'))
+    return [params.get('status'), Number(params.get('startTime')), Number(params.get('endTime')), params.get('cursor')]
+  }
+  const loaded = () => history.positionGroups.value.map(row => row.groupId)
+  history.start()
+  await settle()
+  assert.equal(history.positionStatus.value, 'open')
+  assert.deepEqual(currentQuery(), ['open', 0, initial, null])
+  assert.deepEqual(loaded(), ['newer-open'])
+  now += 1
+  history.loadMore()
+  await settle()
+  assert.deepEqual(currentQuery(), ['open', 0, initial, 'sqlite-snapshot'])
+  assert.deepEqual(loaded(), ['newer-open', 'older-open'])
+  assert.equal(history.pinned.value, true)
+  history.selectStatus('closed')
+  await settle()
+  assert.deepEqual(currentQuery(), ['closed', 0, now, null])
+  assert.deepEqual(loaded(), ['closed'])
+  assert.equal(history.pinned.value, false)
+  history.selectStatus('unmatched')
+  await settle()
+  assert.deepEqual(loaded(), ['unmatched'])
+  history.symbolInput.value = ' BTC '
+  history.selectStatus('')
+  await settle()
+  assert.deepEqual(currentQuery(), [null, 0, now, null])
+  assert.deepEqual(loaded(), ['closed', 'unmatched', 'older-open'])
+  assert.equal(calls.at(-1).params.get('symbol'), 'BTC')
+})
+
+test('页面只读取状态和成交，换仓位状态后丢弃旧的请求结果', async t => {
   const late = Promise.withResolvers()
-  const historicalStart = Date.parse('2020-01-01T00:00:00+08:00')
   const { history, calls, tick } = fixture(t, (path, params) => {
     if (path === '/api/monitor/status') return status(Date.now(), 123456789)
-    assert.equal(path, '/api/monitor/trades')
-    if (Number(params.get('startTime')) !== historicalStart) return late.promise
-    return params.get('cursor') ? Response.json({ list: [row('older')], total: 2 })
-      : Response.json({ list: [row('newer')], total: 2, cursor: 'sqlite-snapshot' })
+    assert.equal(path, '/api/monitor/position-groups')
+    if (params.get('status') !== 'closed') return late.promise
+    return params.get('cursor') ? Response.json({ list: [{ ...row('older'), status: 'closed' }], total: 2 })
+      : Response.json({ list: [{ ...row('newer'), status: 'closed' }], total: 2, cursor: 'sqlite-snapshot' })
   })
   assert.equal(calls.length, 0)
   history.start()
@@ -112,42 +141,96 @@ test('页面只读取状态和成交，换查询范围后丢弃旧的请求结�
   assert.deepEqual(history.updatedAtById.value, { '123': 123456789 })
   assert.deepEqual([...statusRead.params], [['portfolioId', '123']])
   assert.equal(statusRead.body, undefined)
-  history.startDate.value = history.endDate.value = '2020-01-01'
-  history.search()
+  history.symbolInput.value = ' btc '
+  history.selectStatus('closed')
   await settle()
+  assert.equal(calls.at(-1).params.get('symbol'), 'btc')
+  history.symbolInput.value = 'ETH'
   history.loadMore()
   await settle()
   assert.equal(calls.at(-1).params.get('cursor'), 'sqlite-snapshot')
+  assert.equal(calls.at(-1).params.get('symbol'), 'btc')
   assert.equal(calls.filter(c => c.path.endsWith('/status')).length, 1)
   late.resolve(Response.json({ list: [row('discarded')], total: 1 }))
   await settle()
-  assert.deepEqual(history.portfolios.value[0].records.map(r => r.observedId), ['newer', 'older'])
-  const localReads = calls.filter(c => c.path.endsWith('/trades')).length
+  assert.deepEqual(history.portfolios.value[0].records.map(r => r.groupId), ['newer', 'older'])
+  const localReads = calls.filter(c => c.path.endsWith('/position-groups')).length
   await tick()
-  assert.equal(calls.filter(c => c.path.endsWith('/trades')).length, localReads)
+  assert.equal(calls.filter(c => c.path.endsWith('/position-groups')).length, localReads)
   const beforeStop = calls.length
   history.stop()
   assert.deepEqual(history.updatedAtById.value, {})
   assert.equal(calls.length, beforeStop)
   history.start()
   assert.equal(calls.at(-1).path, '/api/monitor/status')
+  history.symbolInput.value = ''
+  history.search()
+  assert.equal(calls.at(-1).params.has('symbol'), false)
 })
 
 test('状态读取失败后重试，期间仍显示 SQLite 历史', async t => {
   let available = false
   const { history, calls, tick } = fixture(t, path => {
-    if (path === '/api/monitor/trades') return Response.json({ list: [row('cached')], total: 1 })
+    if (path === '/api/monitor/position-groups') return Response.json({ list: [row('cached')], total: 1 })
     assert.equal(path, '/api/monitor/status')
     if (!available) throw Error('断线')
     return status(null)
   })
   history.start()
   await settle()
-  assert.equal(calls.at(-1).path, '/api/monitor/status')
+  assert.equal(calls.filter(call => call.path === '/api/monitor/status').length, 1)
   assert.equal(history.statusError.value, '断线')
-  assert.deepEqual(history.portfolios.value[0].records.map(record => record.observedId), ['cached'])
+  assert.deepEqual(history.portfolios.value[0].records.map(record => record.groupId), ['cached'])
   available = true
   await tick()
-  assert.equal(calls.at(-1).path, '/api/monitor/status')
+  assert.equal(calls.filter(call => call.path === '/api/monitor/status').length, 2)
   assert.equal(history.statusError.value, '')
+})
+
+test('盈亏和胜率样本随本地仓位归集更新，翻页和状态筛选只影响明细', async t => {
+  let changedAt = 123456789
+  let assets = [{ asset: 'USDT', total: 10, closed: 6, partial: 4 }]
+  let closedPositions = [{ portfolioId: '123', wins: 1, withPnl: 1, total: 1 }]
+  const { history, calls, tick } = fixture(t, (path, params) => {
+    if (path === '/api/monitor/status') return status(Date.now(), changedAt)
+    assert.equal(path, '/api/monitor/position-groups')
+    return params.has('cursor') ? Response.json({ list: [], total: 1 })
+      : Response.json({ list: [row('recent')], total: 1, cursor: 'older' })
+  }, body => {
+    assert.deepEqual(body, { portfolioIds: ['123'] })
+    return { assets, excludedCloses: 0, closedPositions }
+  })
+  const pnlReads = () => calls.filter(call => call.path === '/api/monitor/position-pnl').length
+
+  history.start()
+  await settle()
+  assert.deepEqual(history.positionPnl.value.assets, assets)
+  assert.deepEqual(history.positionPnl.value.closedPositions, closedPositions)
+  history.loadMore()
+  await settle()
+  assert.equal(history.pinned.value, true)
+  assert.equal(pnlReads(), 1)
+
+  changedAt++
+  assets = [{ asset: 'USDT', total: 11, closed: 11, partial: null }]
+  closedPositions = [{ portfolioId: '123', wins: 2, withPnl: 2, total: 2 }]
+  await tick()
+  assert.deepEqual(history.positionPnl.value.assets, assets)
+  assert.deepEqual(history.positionPnl.value.closedPositions, closedPositions)
+  assert.equal(pnlReads(), 2)
+
+  history.symbolInput.value = 'BTC'
+  history.search()
+  await settle()
+  history.selectStatus('')
+  await settle()
+  assert.equal(pnlReads(), 2)
+  assert.deepEqual(history.positionPnl.value.assets, assets)
+  assert.deepEqual(history.positionPnl.value.closedPositions, closedPositions)
+
+  closedPositions = [{ portfolioId: '123', wins: 2, withPnl: 3, total: 3 }]
+  history.updateManualPosition('123')
+  await settle()
+  assert.deepEqual(history.positionPnl.value.closedPositions, closedPositions)
+  assert.equal(pnlReads(), 3)
 })

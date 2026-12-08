@@ -108,8 +108,8 @@ export function createCloseMailService({ env, getStore, getPortfolioIds, fetchBi
   if (!config) return
 
   const transporter = createTransport(config.transport)
-  const recipients = config.recipients.map(to => ({
-    to, mailboxId: digest(to.toLowerCase()), retryAt: 0, active: undefined,
+  const recipients = config.recipients.map((to, index) => ({
+    to, number: index + 1, mailboxId: digest(to.toLowerCase()), retryAt: 0, active: undefined,
   }))
   const traderNames = new Map()
   let stopped = false
@@ -163,10 +163,12 @@ export function createCloseMailService({ env, getStore, getPortfolioIds, fetchBi
         await transporter.sendMail(tradeEmail(job, { from: config.from, to: recipient.to, trader }))
       } catch (error) {
         const failedAt = now()
-        store.retry(job, failedAt)
+        const retrying = store.retry(job, failedAt)
         recipient.retryAt = failedAt + 15_000
         const code = typeof error?.code === 'string' && /^E[A-Z_]+$/.test(error.code) ? error.code : ''
-        console.warn('成交邮件发送失败，稍后将重试。', code)
+        const detail = [job.trade.symbol, `成交 ${timeFormat.format(job.trade.orderUpdateTime)}（北京时间）`,
+          `记录 ${job.tradeId.slice(0, 12)}`, `收件人 ${recipient.number}`, `第 ${job.attempts} 次`].join(' · ')
+        console.warn(retrying ? '成交邮件发送失败，稍后将重试一次。' : '成交邮件发送失败，重试已结束。', code, detail)
         return
       }
       store.sent(job, now())

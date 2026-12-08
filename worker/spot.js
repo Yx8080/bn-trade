@@ -62,7 +62,7 @@ async function route(request, env) {
   }
   const input = await readOrderJson(request)
   if (input.environment !== environment) {
-    throw new ApiError(409, 'ENVIRONMENT_CHANGED', '交易环境已变更，请重新连接账户并确认订单。')
+    throw new ApiError(409, 'ENVIRONMENT_CHANGED', '交易环境已变更，请刷新页面并重新确认订单。')
   }
   const symbol = requireSymbol(input.symbol)
   if (Object.keys(input).some(key => !orderFields.has(key)) || !isClientOrderId(input.clientOrderId)

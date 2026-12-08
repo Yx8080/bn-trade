@@ -7,7 +7,7 @@
     "dev": "vite --host 127.0.0.1",
     "test": "node --test",
     "build": "vue-tsc --noEmit && vite build",
-    "start": "node --env-file-if-exists=.env.local server/index.js",
+    "start": "node --env-file-if-exists=.env --env-file-if-exists=.env.local server/index.js",
     "preview": "vite preview --host 127.0.0.1"
   },
   "engines": {

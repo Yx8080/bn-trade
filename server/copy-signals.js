@@ -3,6 +3,7 @@ import { invalidData, isUsdtSymbol } from '../worker/trading.js'
 
 export const copySignalHistory = 29 * 86_400_000
 export const copySignalOverlap = 10_000
+export const copySignalDisclosureWindow = 300_000
 
 export function normalizeCopySignal(portfolioId, row) {
   const timestamp = value => typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value
@@ -22,7 +23,8 @@ export function normalizeCopySignal(portfolioId, row) {
     : [portfolioId, row.symbol, String(row.orderId)]
   const id = createHash('sha256').update(JSON.stringify(key)).digest('hex')
   const opens = row.positionSide === 'LONG' ? row.side === 'BUY' : row.side === 'SELL'
-  return { id, symbol: row.symbol, direction: row.positionSide, kind: opens ? 'open' : 'close', time }
+  return { id, symbol: row.symbol, direction: row.positionSide, kind: opens ? 'open' : 'close', time,
+    ...(opens && { leadPrice: String(row.avgPrice).trim() }) }
 }
 
 export function createCopySignals(db) {
@@ -33,10 +35,13 @@ export function createCopySignals(db) {
   const completed = db.prepare(`INSERT INTO copy_signal_samples (portfolio_id, start_time, end_time, recovered_at, error)
     VALUES (?, ?, ?, ?, '') ON CONFLICT(portfolio_id) DO UPDATE SET start_time = excluded.start_time,
     end_time = excluded.end_time, recovered_at = excluded.recovered_at, error = ''`)
-  const save = db.prepare(`INSERT INTO copy_signals (portfolio_id, id, time, symbol, direction, kind) VALUES (?, ?, ?, ?, ?, ?)
+  const save = db.prepare(`INSERT INTO copy_signals (portfolio_id, id, time, symbol, direction, kind, published_at, lead_price) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(portfolio_id, id) DO NOTHING`)
-  const select = db.prepare(`SELECT id, time, symbol, direction, kind FROM copy_signals
+  const select = db.prepare(`SELECT id, time, symbol, direction, kind, published_at AS publishedAt, lead_price AS leadPrice FROM copy_signals
     WHERE portfolio_id = ? AND time > ? AND time <= ? ORDER BY time, id`)
+  const lateOpenings = db.prepare(`SELECT id, time, symbol, direction, published_at AS publishedAt FROM copy_signals
+    WHERE portfolio_id = :id AND kind = 'open' AND published_at BETWEEN :publishedAfter AND :now
+      AND time > :openedAfter AND time <= :expiredThrough ORDER BY published_at, id`)
   const prune = db.prepare('DELETE FROM copy_signals WHERE time < ?')
 
   return {
@@ -51,7 +56,7 @@ export function createCopySignals(db) {
           contiguous ? Math.max(end, previous.end) : end, previous?.error ? now : previous?.recoveredAt ?? 0)
         let changed = Boolean(previous?.error)
         for (const signal of signals) {
-          if (save.run(id, signal.id, signal.time, signal.symbol, signal.direction, signal.kind).changes) changed = true
+          if (save.run(id, signal.id, signal.time, signal.symbol, signal.direction, signal.kind, now, signal.leadPrice ?? null).changes) changed = true
         }
         prune.run(now - copySignalHistory)
         db.exec('COMMIT')
@@ -61,15 +66,19 @@ export function createCopySignals(db) {
         throw error
       }
     },
-    read(id, start, end) {
+    read(id, start, end, openings) {
       db.exec('BEGIN')
       try {
         const sample = status.get(id)
         if (sample?.error || sample?.end == null || sample.start > start) return null
         const through = Math.min(sample.end, end)
-        return through < start ? null : {
-          through, recoveredAt: sample.recoveredAt, signals: select.all(id, start, through),
-        }
+        if (through < start) return null
+        const signals = select.all(id, Math.max(sample.start, openings?.start ?? start), through)
+        const late = openings ? lateOpenings.all({
+          id, publishedAfter: openings.publishedAfter, now: openings.now, openedAfter: openings.openedAfter,
+          expiredThrough: openings.expiredThrough,
+        }) : []
+        return { through, recoveredAt: sample.recoveredAt, signals, late }
       } finally {
         db.exec('COMMIT')
       }

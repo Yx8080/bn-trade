@@ -1,15 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import worker from '../worker/index.js'
 import { ApiError } from '../worker/trading.js'
-import { copySignalHistory, copySignalOverlap, normalizeCopySignal } from './copy-signals.js'
+import { copySignalDisclosureWindow as recentOverlap, copySignalHistory, copySignalOverlap, normalizeCopySignal } from './copy-signals.js'
 
 const interval = 5_000
+const copyPollInterval = 2_000
+const minCopyRequestGap = 1_000
+const maxConcurrentRequests = 2
 const historyWindow = 86_400_000
-const recentOverlap = 300_000
+const pageSize = 50
 const exactNumericFields = new Set(['orderId', 'positionId', 'avgPrice', 'executedQty', 'quoteQuantity', 'totalPnl'])
 
 async function historyPage(fetchBinance, portfolioId, { startTime, endTime, indexValue }, signal) {
-  const body = { portfolioId, startTime, endTime, pageSize: 50, indexValue }
+  const body = { portfolioId, startTime, endTime, pageSize, indexValue }
   const req = new Request('http://localhost/api/binance/latest-records', { method: 'POST',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
   const response = await worker.fetch(req, { fetchBinance: (url, init) =>
@@ -42,8 +45,10 @@ export function createPortfolioMonitor({ fetchBinance, getStore, getPortfolioIds
   let leaseUntil = 0
   let stopped = false
   let nextAt = 0
+  let nextWatchlistAt = 0
+  let watchlistRequest
   let preferCopy = true
-  let active
+  const running = new Map()
 
   function refresh(at = now()) {
     if (stopped) return
@@ -65,7 +70,7 @@ export function createPortfolioMonitor({ fetchBinance, getStore, getPortfolioIds
       else {
         feeds.set(id, { id, controller: new AbortController(), startedAt: at, endTime: at,
           sampledThrough: -1, history: undefined, lastSuccessAt: null, lastPositionChangeAt: null, error: '',
-          failures: 0, retryAt: 0, copySince: since })
+          failures: 0, retryAt: 0, nextPollAt: 0, copySince: since })
       }
     }
   }
@@ -102,20 +107,18 @@ export function createPortfolioMonitor({ fetchBinance, getStore, getPortfolioIds
       }
     }
     return { startTime, endTime: Math.min(target, startTime + (copy ? feed.querySpan ?? historyWindow : historyWindow)),
-      archiveSince: target - historyWindow, cursors: new Set(),
+      archiveSince: target - historyWindow, cursors: new Set(), count: 0,
       rows: copy ? new Map() : undefined }
   }
 
-  function completeCopyPage(query, list, total, hasCursor) {
-    if (!Number.isSafeInteger(total) || total < 0 || (query.total != null && total !== query.total)) return false
-    query.total = total
-    const previousCount = query.rows.size
+  function collectCopyRows(rows, list) {
+    const previousCount = rows.size
     for (const row of list) {
       const key = JSON.stringify([row?.orderId, row?.symbol, row?.positionSide, row?.side, row?.type, row?.status,
         row?.orderTime, row?.orderUpdateTime, row?.executedQty, row?.avgPrice, row?.totalPnl, row?.positionId])
-      if (!query.rows.has(key)) query.rows.set(key, row)
+      if (!rows.has(key)) rows.set(key, row)
     }
-    return query.rows.size === total || (hasCursor && query.rows.size < total && query.rows.size > previousCount)
+    return rows.size - previousCount
   }
 
   async function sample(feed) {
@@ -126,22 +129,28 @@ export function createPortfolioMonitor({ fetchBinance, getStore, getPortfolioIds
     const { startTime, endTime } = query
     const { list, total, indexValue } = await historyPage(fetchBinance, feed.id, query, feed.controller.signal)
     if (!current(feed)) return
-    // Binance can return the last row's cursor even when it has no next page.
+    const newRows = copy ? collectCopyRows(query.rows, list) : list.length
+    query.count += newRows
+    const validTotal = Number.isSafeInteger(total) && total >= 0
     const hasCursor = list.length > 0 && typeof indexValue === 'string' && indexValue !== '' && indexValue !== '-1'
-    const firstPageComplete = !query.indexValue && Number.isSafeInteger(total) && total <= list.length
-    const validCopyPage = !copy || completeCopyPage(query, list, total, hasCursor)
-    const hasMore = copy ? query.rows.size < total && hasCursor : !firstPageComplete && hasCursor
+    // Binance can undercount the rows or return the last row's cursor on the final page.
+    // Confirm a full page or a count mismatch by reading the cursor when one is available.
+    const hasMore = hasCursor && (list.length >= pageSize || query.count !== total)
+    const incomplete = (hasMore && query.cursors.has(indexValue))
+      || (copy && (!validTotal || (list.length > 0 && newRows === 0)))
+      || (!hasMore && validTotal && query.count < total)
     const visible = list.filter(row => {
       const raw = row?.orderUpdateTime
       const time = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw
       return Number.isSafeInteger(time) && time >= Math.max(startTime, query.archiveSince) && time <= endTime
     })
     if (visible.length) {
-      const changed = getStore().record(feed.id, { startTime, endTime, rows: visible })
+      const observedAt = now()
+      const changed = getStore().record(feed.id, { startTime, endTime, rows: visible, observedAt })
       // An older entry can complete a position whose close was already saved.
-      if (changed.length) feed.lastPositionChangeAt = now()
+      if (changed.length) feed.lastPositionChangeAt = observedAt
     }
-    if (!validCopyPage || (hasMore && query.cursors.has(indexValue))) {
+    if (incomplete) {
       feed.history = undefined
       if (copy) feed.querySpan = Math.max(recentOverlap, Math.floor((endTime - startTime) / 2))
       throw new ApiError(502, 'MONITOR_UPSTREAM_CURSOR', '币安返回的成交分页不完整，将重新同步。')
@@ -172,7 +181,44 @@ export function createPortfolioMonitor({ fetchBinance, getStore, getPortfolioIds
     feed.failures = 0
   }
 
-  async function run() {
+  function deferRequests(samplerStore, deadline) {
+    nextAt = Math.max(nextAt, deadline)
+    samplerStore?.schedule(owner, nextAt)
+  }
+
+  async function sampleFeed(feed, samplerStore, isCopy, hasCopy) {
+    try {
+      await sample(feed)
+    } catch (error) {
+      if (current(feed)) {
+        feed.error = error instanceof ApiError ? error.message : '监控采样暂时失败，请稍后查看。'
+        if (feed.copySince !== undefined) {
+          const signals = getCopySignals()
+          if (signals.status(feed.id)?.error !== feed.error) signals.fail(feed.id, feed.error)
+        }
+        const failedAt = now()
+        feed.retryAt = failedAt + backoff(error, failedAt, ++feed.failures)
+        if ([401, 403, 418, 429, 451].includes(error.status) || error.offline || error.retryAfter || error.headers?.['Retry-After']) {
+          deferRequests(samplerStore, feed.retryAt)
+        }
+      }
+    } finally {
+      if (current(feed)) {
+        if (!isCopy) {
+          nextWatchlistAt = now() + interval
+          if (!hasCopy) deferRequests(samplerStore, nextWatchlistAt)
+        }
+        samplerStore?.save(feedStatus(feed))
+      }
+    }
+  }
+
+  function onPollError(error) {
+    nextAt = Math.max(nextAt, now() + interval)
+    console.warn('读取后台监控组合失败', error?.code ?? error?.name)
+  }
+
+  function dispatch() {
     const at = now()
     if (stopped) return
     const samplerStore = getSamplerStore?.()
@@ -184,57 +230,47 @@ export function createPortfolioMonitor({ fetchBinance, getStore, getPortfolioIds
     }
     if (at < nextAt) return
     refresh(at)
+    const hasCopy = [...feeds.values()].some(feed => feed.copySince !== undefined)
+    if (running.size >= (hasCopy ? maxConcurrentRequests : 1)) return
     let feed
     for (const candidate of feeds.values()) {
-      if (at < candidate.retryAt || (!candidate.history && candidate.endTime <= candidate.sampledThrough)) continue
+      if (running.has(candidate) || at < Math.max(candidate.nextPollAt, candidate.retryAt)
+        || (!candidate.history && candidate.endTime <= candidate.sampledThrough)) continue
+      const isCopy = candidate.copySince !== undefined
+      if (!isCopy && (watchlistRequest || at < nextWatchlistAt)) continue
       feed ??= candidate
-      if ((candidate.copySince !== undefined) === preferCopy) { feed = candidate; break }
+      if (isCopy === preferCopy) { feed = candidate; break }
     }
     if (!feed) return
-    const { id } = feed
-    // Give active strategies regular slots while keeping watchlist-only feeds moving.
-    preferCopy = feed.copySince === undefined
-    feeds.delete(id)
-    feeds.set(id, feed)
-    try {
-      await sample(feed)
-    } catch (error) {
-      if (current(feed)) {
-        feed.error = error instanceof ApiError ? error.message : '监控采样暂时失败，请稍后查看。'
-        if (feed.copySince !== undefined) {
-          const signals = getCopySignals()
-          if (signals.status(id)?.error !== feed.error) {
-            signals.fail(id, feed.error)
-          }
-        }
-        const delay = backoff(error, now(), ++feed.failures)
-        feed.retryAt = now() + delay
-        if ([401, 403, 418, 429, 451].includes(error.status) || error.offline || error.retryAfter || error.headers?.['Retry-After']) {
-          nextAt = Math.max(nextAt, feed.retryAt)
-        }
-      }
-    } finally {
-      nextAt = Math.max(nextAt, now() + interval)
-      samplerStore?.schedule(owner, nextAt)
-      if (current(feed)) samplerStore?.save(feedStatus(feed))
-    }
+
+    const isCopy = feed.copySince !== undefined
+    deferRequests(samplerStore, at + (hasCopy ? minCopyRequestGap : interval))
+    if (isCopy) feed.nextPollAt = at + copyPollInterval
+    // Rotate eligible portfolios within each class, with slots for the watchlist between copy polls.
+    preferCopy = !isCopy
+    feeds.delete(feed.id)
+    feeds.set(feed.id, feed)
+    const request = sampleFeed(feed, samplerStore, isCopy, hasCopy).catch(onPollError).finally(() => {
+      running.delete(feed)
+      if (!isCopy) watchlistRequest = undefined
+    })
+    running.set(feed, request)
+    if (!isCopy) watchlistRequest = request
+    return request
   }
 
   function poll() {
-    if (!active) active = run().catch(error => {
-      nextAt = now() + interval
-      console.warn('读取后台监控组合失败', error?.code ?? error?.name)
-    }).finally(() => { active = undefined })
-    return active
+    try { return dispatch() ?? running.values().next().value }
+    catch (error) { onPollError(error) }
   }
-  const timer = setInterval(poll, 1_000)
+  const timer = setInterval(poll, 250)
   timer.unref()
   return { refresh, status, poll, async close() {
     stopped = true
     clearInterval(timer)
     for (const feed of feeds.values()) feed.controller.abort()
     feeds.clear()
-    await active
+    await Promise.all(running.values())
     if (leaseUntil) {
       leaseUntil = 0
       getSamplerStore().release(owner)

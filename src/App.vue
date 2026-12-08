@@ -1,49 +1,82 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   ArrowRight,
   Calendar,
-  Connection,
+  Close,
+  Coin,
   DataAnalysis,
+  DataLine,
   Document,
   Histogram,
-  Money,
-  SwitchButton,
+  Stopwatch,
   TrendCharts,
   User,
 } from '@element-plus/icons-vue'
-import { bindAccount, FuturesError, getBindingEnvironment, revokeSession, tradingEnvironment,
-  setUnauthorizedHandler, type BoundSession, type CopyConfig } from './futures'
-import { loadWatchlist, saveWatchlist, type LeadPortfolio } from './portfolios'
-import { fetchMonitoredPortfolios, saveMonitoredPortfolios, shanghaiDate } from './trades'
+import { getLocalSession, setUnauthorizedHandler, tradingEnvironment, type BoundSession, type CopyConfig } from './futures'
+import { defaultLeadPortfolios, isBinancePortfolioId, okxLeadCode } from '../shared/lead-portfolios.js'
+import { loadWatchlist, saveWatchlist, type LeadExchange, type LeadPortfolio } from './portfolios'
+import { fetchMonitoredPortfolios, fundingAnomalyChange, fundingAnomalyLabel, saveMonitoredPortfolios, shanghaiDate,
+  subscribeFundingAnomalies, type FundingAnomaly, type FundingAnomalyFeed } from './trades'
 import { restorePreviousPending } from './components/pendingOrder'
 import PortfolioMonitor from './components/PortfolioMonitor.vue'
+import OkxLeadMonitor from './components/OkxLeadMonitor.vue'
+import FundingMonitor from './components/FundingMonitor.vue'
+import PriceMonitor from './components/PriceMonitor.vue'
+import PaperFutures from './components/PaperFutures.vue'
 import CopyPnl from './components/CopyPnl.vue'
 import TradingDesk from './components/TradingDesk.vue'
 import WatchlistEditor from './components/WatchlistEditor.vue'
-import WorkspaceDialog from './components/WorkspaceDialog.vue'
 
 const UserGuide = defineAsyncComponent(() => import('./components/UserGuide.vue'))
 const nav = [
   { id: 'monitor', name: '带单监控', icon: DataAnalysis },
+  { id: 'prices', name: '市场行情', icon: DataLine },
+  { id: 'funding', name: '资金费率监控', icon: Coin },
   { id: 'futures', name: '合约交易', icon: TrendCharts },
-  { id: 'spot', name: '现货买入', icon: Money },
+  { id: 'paper', name: '合约模拟盘', icon: Stopwatch },
   { id: 'pnl', name: '盈亏情况', icon: Histogram },
   { id: 'guide', name: '操作文档', icon: Document },
 ] as const
 type Section = (typeof nav)[number]['id']
 const active = ref<Section>('monitor')
+const monitorExchange = ref<LeadExchange>('binance')
+const fundingView = ref<'rates' | 'anomalies'>('rates')
+const fundingAnomalies = shallowRef<FundingAnomalyFeed>()
+const anomaliesOffline = ref(false)
+const fundingNotification = shallowRef<{ event: FundingAnomaly; more: number }>()
+let lastAnomalyId: number | undefined
+let unsubscribeAnomalies: (() => void) | undefined
+onMounted(() => {
+  unsubscribeAnomalies = subscribeFundingAnomalies(feed => {
+    anomaliesOffline.value = !feed
+    if (!feed) return
+    fundingAnomalies.value = feed
+    const newest = feed.events[0]?.id ?? 0
+    if (lastAnomalyId !== undefined && newest > lastAnomalyId) {
+      const seen = lastAnomalyId
+      fundingNotification.value = { event: feed.events[0], more: feed.events.filter(event => event.id > seen).length - 1 }
+    }
+    lastAnomalyId = Math.max(lastAnomalyId ?? 0, newest)
+  })
+})
+function openFundingAnomalies() {
+  fundingView.value = 'anomalies'
+  active.value = 'funding'
+  fundingNotification.value = undefined
+}
+
 watch(active, () => {
   document.documentElement.scrollTop = 0
 })
-const symbols = ref({ futures: 'BTCUSDT', spot: 'BTCUSDT' })
+const futuresSymbol = ref('BTCUSDT')
 const futuresTab = ref<'copy' | 'manual'>('copy')
 const copyDraft = ref<CopyConfig | null>(null)
 watch(active, section => {
   if (section !== 'futures') futuresTab.value = 'copy'
 })
 function openQuote(symbol: string) {
-  symbols.value.futures = symbol
+  futuresSymbol.value = symbol
   futuresTab.value = 'manual'
   active.value = 'futures'
 }
@@ -51,21 +84,26 @@ const activeName = computed(() => nav.find((item) => item.id === active.value)?.
 const binding = shallowRef<{ session: BoundSession; token: string }>()
 const session = computed(() => binding.value?.session ?? null)
 const token = computed(() => binding.value?.token ?? '')
-const connectionRevision = ref(0)
-const accountNotice = ref('')
+const accountNotice = ref('正在验证本地币安账户…')
 const marketLabel = computed(() => session.value?.markets.map(market => market === 'futures' ? '合约' : '现货').join('、'))
+const futuresAccess = computed(() => session.value?.markets.includes('futures'))
 const scope = computed(() => session.value ? 'live:owner:' + session.value.id : 'guest')
 watch(scope, (_, previous) => {
   if (previous !== 'guest') copyDraft.value = null
 })
 const entries = ref<LeadPortfolio[]>([])
+const binanceEntries = computed(() => entries.value.filter(entry => isBinancePortfolioId(entry.id)))
+const okxEntries = computed(() => entries.value.filter(entry => okxLeadCode(entry.id)))
 const revision = ref(0)
 const editorOpen = ref(false)
+const editorExchange = ref<LeadExchange>('binance')
+const editorEntries = computed(() => editorExchange.value === 'okx' ? okxEntries.value : binanceEntries.value)
 const addingPortfolio = ref(false)
 const savingPortfolios = ref(false)
 const watchlistError = ref('')
-function openEditor(add = false) {
+function openEditor(add = false, exchange: LeadExchange = 'binance') {
   addingPortfolio.value = add
+  editorExchange.value = exchange
   watchlistError.value = ''
   editorOpen.value = true
 }
@@ -84,7 +122,7 @@ watch(
       const ids = await fetchMonitoredPortfolios(token.value, current.signal)
       if (!ids || current.signal.aborted || revision.value !== previousRevision) return
       if (ids.length === local.length && ids.every((id, index) => id === local[index].id)) return
-      const names = new Map(local.map(({ id, name }) => [id, name]))
+      const names = new Map([...defaultLeadPortfolios, ...local].map(({ id, name }) => [id, name]))
       entries.value = ids.map(id => ({ id, name: names.get(id) ?? '' }))
       revision.value++
     } catch {
@@ -96,13 +134,16 @@ watch(
 async function save(entriesToSave: LeadPortfolio[]) {
   if (savingPortfolios.value) return
   const owner = scope.value
+  const exchange = editorExchange.value
+  const names = new Map([...defaultLeadPortfolios, ...entries.value, ...entriesToSave].map(({ id, name }) => [id, name]))
   savingPortfolios.value = true
   watchlistError.value = ''
   try {
-    await saveMonitoredPortfolios(entriesToSave.map(entry => entry.id), token.value || undefined)
-    const saved = saveWatchlist(owner, entriesToSave)
+    const ids = await saveMonitoredPortfolios(entriesToSave.map(entry => entry.id), token.value || undefined, exchange)
+    const combined = ids.map(id => ({ id, name: names.get(id) ?? '' }))
+    const saved = saveWatchlist(owner, combined)
     if (scope.value !== owner) return
-    entries.value = entriesToSave
+    entries.value = combined
     storageNotice.value = saved ? '' : '后台监控已更新，浏览器无法保存组合列表。'
     revision.value++
     editorOpen.value = false
@@ -113,111 +154,49 @@ async function save(entriesToSave: LeadPortfolio[]) {
   }
 }
 
-const connecting = ref(false)
-const loginOpen = ref(false)
-const apiKey = ref('')
-const apiSecret = ref('')
-const secureOrigin = window.isSecureContext
-const serviceEnvironment = ref<BoundSession['environment'] | null>(null)
-const environmentError = ref('')
-const localProduction = ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname) && window.location.port === '3000'
-const environmentRetry = ref(0)
-const loginError = ref('')
-let bindAttempt = 0
-
-watch([loginOpen, environmentRetry], async ([open], _, onCleanup) => {
-  serviceEnvironment.value = null
-  environmentError.value = ''
-  if (!open || !secureOrigin) return
+let accountRequest: AbortController | undefined
+let accountTimer: number | undefined
+async function refreshLocalAccount() {
+  if (accountRequest) return
   const current = new AbortController()
-  onCleanup(() => current.abort())
+  accountRequest = current
   try {
-    const verified = await getBindingEnvironment(current.signal)
+    const local = await getLocalSession(current.signal)
     if (current.signal.aborted) return
-    serviceEnvironment.value = verified
-  } catch (error) {
-    if (!current.signal.aborted) environmentError.value = error instanceof FuturesError && error.code === 'INCOMPATIBLE_BINDING'
-      ? error.message : '暂时无法确认实盘连接，请检查交易服务。'
-  }
-})
-
-function closeLogin() {
-  bindAttempt++
-  connecting.value = false
-  loginOpen.value = false
-  apiKey.value = ''
-  apiSecret.value = ''
-  loginError.value = ''
-}
-
-async function retire(oldToken: string) {
-  if (!oldToken) return
-  try {
-    await revokeSession(oldToken)
-  } catch {
-    accountNotice.value = '服务端暂未确认旧会话注销。该会话到期后会自动失效。'
-  }
-}
-
-async function connect() {
-  if (connecting.value || !secureOrigin || serviceEnvironment.value !== tradingEnvironment || !apiKey.value.trim() || !apiSecret.value.trim()) return
-  const attempt = ++bindAttempt
-  connecting.value = true
-  loginError.value = ''
-  try {
-    const connected = await bindAccount({ environment: serviceEnvironment.value, apiKey: apiKey.value.trim(), apiSecret: apiSecret.value.trim() })
-    if (attempt !== bindAttempt) {
-      // The dialog may close while the server issues a session. Revoke the returned token.
-      void retire(connected.token)
+    if (!local) {
+      binding.value = undefined
+      accountNotice.value = '在项目根目录的 .env 中填写 BINANCE_API_KEY 和 BINANCE_API_SECRET 后重启服务。'
       return
     }
-    const oldToken = token.value
-    const { token: newToken, ...identity } = connected
-    restorePreviousPending(identity)
-    binding.value = { session: identity, token: newToken }
-    connectionRevision.value++
+    if (local.token !== token.value) {
+      const { token: newToken, ...identity } = local
+      restorePreviousPending(identity)
+      binding.value = { session: identity, token: newToken }
+    }
     accountNotice.value = ''
-    closeLogin()
-    if (oldToken !== newToken) void retire(oldToken)
   } catch (cause) {
-    if (attempt === bindAttempt) loginError.value = cause instanceof Error ? cause.message : '连接账户失败。'
+    if (current.signal.aborted) return
+    if (session.value && session.value.expiresAt <= Date.now()) binding.value = undefined
+    accountNotice.value = cause instanceof Error ? cause.message : '暂时无法读取本地币安账户。'
   } finally {
-    if (attempt === bindAttempt) connecting.value = false
+    accountRequest = undefined
   }
 }
-function disconnect() {
-  const oldToken = token.value
-  closeLogin()
-  binding.value = undefined
-  accountNotice.value = ''
-  void retire(oldToken)
-}
-function expireSession(expired: string) {
-  if (!expired || token.value !== expired) return
-  binding.value = undefined
-  accountNotice.value = '交易会话已失效，请重新连接账户。'
-}
-setUnauthorizedHandler(expireSession)
-watch(binding, (connected, _, onCleanup) => {
-  if (!connected) return
-  let timer: number
-  const checkExpiry = () => {
-    window.clearTimeout(timer)
-    const remaining = connected.session.expiresAt - Date.now()
-    if (remaining <= 0) expireSession(connected.token)
-    else timer = window.setTimeout(checkExpiry, Math.min(remaining, 2_147_483_647))
-  }
-  checkExpiry()
-  document.addEventListener('visibilitychange', checkExpiry)
-  onCleanup(() => {
-    window.clearTimeout(timer)
-    document.removeEventListener('visibilitychange', checkExpiry)
+onMounted(() => {
+  setUnauthorizedHandler(expired => {
+    if (token.value !== expired) return
+    binding.value = undefined
+    accountNotice.value = '正在重新验证本地币安账户…'
+    void refreshLocalAccount()
   })
+  void refreshLocalAccount()
+  accountTimer = window.setInterval(refreshLocalAccount, 30_000)
 })
 onUnmounted(() => {
-  bindAttempt++
+  unsubscribeAnomalies?.()
+  window.clearInterval(accountTimer)
+  accountRequest?.abort()
   setUnauthorizedHandler()
-  void retire(token.value)
 })
 const today = shanghaiDate(Date.now())
 </script>
@@ -251,22 +230,9 @@ const today = shanghaiDate(Date.now())
       <div class="identity">
         <span class="identity-avatar"><User /></span>
         <div>
-          <strong>{{ session ? 'UID ' + session.uid : '访客工作区' }}</strong>
-          <small>
-            {{
-              session ? '实盘 · 已验证' + marketLabel : '公开数据'
-            }}
-          </small>
+          <strong>{{ session ? 'UID ' + session.uid : '本地工作台' }}</strong>
+          <small>{{ session ? '实盘 · 已验证' + marketLabel : '公开数据' }}</small>
         </div>
-        <button
-          v-if="session"
-          class="sidebar-icon"
-          aria-label="断开账户"
-          title="断开账户"
-          @click="disconnect"
-        >
-          <SwitchButton />
-        </button>
       </div>
     </aside>
     <div class="main-shell">
@@ -281,109 +247,85 @@ const today = shanghaiDate(Date.now())
             <Calendar />
             {{ today.replaceAll('-', '.') }}
           </span>
-          <button class="btn account-button" type="button" @click="loginOpen = true">
-            <component :is="session ? User : Connection" aria-hidden="true" />
-            {{ session ? '切换账户' : '连接账户' }}
-          </button>
         </div>
       </header>
       <main class="main-content">
+        <aside v-if="fundingNotification" class="notice warning funding-notification">
+          <div role="status">
+            <strong>{{ fundingNotification.event.symbol }} · {{ fundingAnomalyLabel(fundingNotification.event) }}</strong>
+            <p>{{ fundingAnomalyChange(fundingNotification.event) }}
+              <span v-if="fundingNotification.more"> · 另有 {{ fundingNotification.more }} 条异动</span>
+            </p>
+          </div>
+          <div class="funding-notification-actions">
+            <button type="button" class="btn small" @click="openFundingAnomalies">查看异动</button>
+            <button type="button" class="icon-button" aria-label="关闭异动提醒" @click="fundingNotification = undefined">
+              <Close aria-hidden="true" />
+            </button>
+          </div>
+        </aside>
         <p v-if="storageNotice" class="notice warning" role="status">{{ storageNotice }}</p>
-        <p v-if="accountNotice" class="notice warning" role="status">{{ accountNotice }}</p>
+        <p v-if="accountNotice && (active === 'futures' || active === 'pnl')" class="notice warning" role="status">{{ accountNotice }}</p>
         <p v-if="session" class="mobile-account-status" role="status">UID {{ session.uid }} · 实盘 · 已验证{{ marketLabel }}访问</p>
-        <p v-if="session && (active === 'futures' || active === 'spot') && !session.markets.includes(active)" class="notice warning" role="status">
-          当前密钥已验证{{ marketLabel }}访问。如需{{ active === 'futures' ? '合约' : '现货' }}交易，请切换到可访问该市场的密钥。
+        <p v-if="session && active === 'futures' && !futuresAccess" class="notice warning" role="status">
+          本地密钥已通过现货验证，合约访问待验证。
         </p>
         <div v-show="active === 'monitor'">
-          <PortfolioMonitor
-            :key="scope + ':' + revision"
-            :entries="entries"
-            :visible="active === 'monitor'"
-            @edit="openEditor()"
-            @quote="openQuote"
-          />
+          <div class="monitor-exchange" role="group" aria-label="带单交易所">
+            <button type="button" :aria-pressed="monitorExchange === 'binance'" @click="monitorExchange = 'binance'">币安</button>
+            <button type="button" :aria-pressed="monitorExchange === 'okx'" @click="monitorExchange = 'okx'">欧易 OKX</button>
+          </div>
+          <div v-show="monitorExchange === 'binance'">
+            <PortfolioMonitor
+              :key="scope + ':' + revision"
+              :entries="binanceEntries"
+              :visible="active === 'monitor' && monitorExchange === 'binance'"
+              @edit="openEditor()"
+              @quote="openQuote"
+            />
+          </div>
+          <OkxLeadMonitor v-if="active === 'monitor' && monitorExchange === 'okx'" :key="scope + ':' + revision"
+            :entries="okxEntries" @edit="openEditor(false, 'okx')" />
         </div>
+        <PriceMonitor v-if="active === 'prices'" />
+        <FundingMonitor v-if="active === 'funding'" v-model:view="fundingView"
+          :anomalies="fundingAnomalies" :anomalies-offline="anomaliesOffline" />
         <TradingDesk
-          v-if="active === 'futures' || active === 'spot'"
-          :key="[scope, connectionRevision, active].join(':')"
-          v-model:symbol="symbols[active === 'spot' ? 'spot' : 'futures']"
+          v-if="active === 'futures'"
+          :key="scope + ':' + (futuresAccess ? 'futures' : 'preview')"
+          v-model:symbol="futuresSymbol"
           v-model:futures-tab="futuresTab"
           v-model:copy-draft="copyDraft"
-          :entries="entries"
-          :market="active"
+          :entries="binanceEntries"
           :environment="tradingEnvironment"
           :session="session"
           :token="token"
-          @connect="loginOpen = true"
           @edit="openEditor(true)"
         />
-        <CopyPnl v-if="active === 'pnl'" :key="[scope, connectionRevision].join(':')"
-          :session="session" :token="token" :entries="entries" @connect="loginOpen = true" />
+        <PaperFutures v-if="active === 'paper'" />
+        <CopyPnl v-if="active === 'pnl'" :key="scope" :session="session" :token="token" :entries="binanceEntries" />
         <UserGuide v-if="active === 'guide'" />
       </main>
     </div>
     <WatchlistEditor
       v-if="editorOpen"
-      :portfolios="entries"
+      :portfolios="editorEntries"
+      :exchange="editorExchange"
       :adding="addingPortfolio"
       :saving="savingPortfolios"
       :save-error="watchlistError"
       @close="editorOpen = false"
       @save="save"
     />
-    <WorkspaceDialog
-      v-if="loginOpen"
-      :title="session ? '切换交易账户' : '连接交易账户'"
-      @close="closeLogin"
-    >
-      <p v-if="serviceEnvironment" class="dialog-description">
-        服务向币安验证账户 UID 和市场权限。API Key 和 Secret 仅在内存中使用，服务重启后需重新连接。更换密钥后仍可查看同一 UID 的交易记录。
-      </p>
-      <div v-if="session" class="current-identity">
-        <span>当前账户 · UID {{ session.uid }}<small class="verified-markets">实盘 · 已验证{{ marketLabel }}访问</small></span>
-        <button class="text-button" @click="disconnect">断开账户</button>
-      </div>
-      <p v-if="!secureOrigin" class="notice error" role="alert">请在 HTTPS 或本机 localhost 地址打开工作台后再绑定密钥。</p>
-      <p v-else-if="environmentError" class="notice error" role="alert">
-        {{ environmentError }}
-        <a v-if="localProduction" class="text-button" href="http://127.0.0.1:5173/">打开本机开发版（5173）</a>
-        <button type="button" class="text-button" @click="environmentRetry++">重试</button>
-      </p>
-      <p v-else-if="!serviceEnvironment" class="ticket-hint" role="status">正在确认实盘连接和密钥保存方式…</p>
-      <form v-else class="binding-form" autocomplete="off" @submit.prevent="connect">
-        <div class="binding-environment">
-          <TrendCharts aria-hidden="true" />
-          <span>当前交易环境 <strong>实盘</strong></span>
-          <small>真实资金</small>
-        </div>
-        <label class="field"><span>币安 API Key</span>
-          <input v-model="apiKey" type="password" required autocomplete="off" spellcheck="false" autocapitalize="none"
-            :disabled="connecting" placeholder="输入实盘 API Key" />
-        </label>
-        <label class="field"><span>币安 API Secret</span>
-          <input v-model="apiSecret" type="password" required autocomplete="off" spellcheck="false" autocapitalize="none"
-            :disabled="connecting" placeholder="输入与 API Key 配对的 Secret" />
-        </label>
-        <p v-if="loginError" class="notice error" role="alert">{{ loginError }}</p>
-        <div class="dialog-actions">
-          <button type="button" class="btn" @click="closeLogin">取消</button>
-          <button type="submit" class="btn primary" :disabled="connecting || !apiKey.trim() || !apiSecret.trim()">
-            {{ connecting ? '正在验证…' : '验证并绑定账户' }}
-          </button>
-        </div>
-      </form>
-    </WorkspaceDialog>
   </div>
 </template>
 
 <style scoped>
-.binding-form { display: grid; gap: 12px; }
-.binding-form .dialog-actions { margin-top: 4px; }
-.binding-environment { display: flex; align-items: center; gap: 9px; color: #87521a; background: #fff4e4; border: 1px solid #efdbbb; border-radius: 8px; padding: 11px 13px; font-size: 12px; }
-.binding-environment > svg { width: 17px; height: 17px; }
-.binding-environment strong { margin-left: 4px; font-size: 14px; }
-.binding-environment small { margin-left: auto; font-size: 12px; }
-.verified-markets { display: block; color: var(--muted); margin-top: 4px; }
+.monitor-exchange { display: inline-flex; gap: 3px; padding: 3px; margin-bottom: 17px; border: 1px solid var(--line); border-radius: 8px; background: #eef2ee; }
+.monitor-exchange button { border: 1px solid transparent; border-radius: 5px; padding: 6px 15px; background: none; color: var(--muted); font: inherit; font-size: 13px; font-weight: 620; }
+.monitor-exchange button[aria-pressed='true'] { border-color: var(--line); background: white; color: var(--green); }
+.funding-notification { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 16px; }
+.funding-notification-actions { display: flex; align-items: center; gap: 7px; }
 .mobile-account-status { display: none; }
 @media (max-width: 820px) {
   .mobile-account-status { display: block; font-size: 12px; color: var(--muted); margin-bottom: 12px; }

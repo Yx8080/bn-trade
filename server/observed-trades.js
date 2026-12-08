@@ -54,14 +54,15 @@ export function exactAmount(value) {
   return (coefficient.startsWith('-') ? '-' : '') + significant + 'e' + power
 }
 
-function decodeCursor(value, portfolioId, startTime, endTime, latest) {
+function decodeCursor(value, portfolioId, startTime, endTime, latest, symbolKey) {
   if (typeof value !== 'string' || !value.length || value.length > 512 || !/^[A-Za-z0-9_-]+$/.test(value)) throw badCursor()
   let decoded
   try { decoded = JSON.parse(Buffer.from(value, 'base64url').toString('utf8')) }
   catch { throw badCursor() }
-  if (!Array.isArray(decoded) || decoded.length !== 6) throw badCursor()
-  const [id, start, end, snapshot, time, revision] = decoded
-  if (id !== portfolioId || start !== startTime || end !== endTime || !validTime(snapshot) || snapshot > latest
+  if (!Array.isArray(decoded) || decoded.length !== (symbolKey ? 7 : 6)) throw badCursor()
+  const [id, start, end, snapshot, time, revision, filterKey] = decoded
+  if (id !== portfolioId || start !== startTime || end !== endTime || filterKey !== symbolKey
+    || !validTime(snapshot) || snapshot > latest
     || !validTime(time) || time < start || time > end || !Number.isSafeInteger(revision) || revision < 1 || revision > snapshot) throw badCursor()
   return { snapshot, time, revision }
 }
@@ -70,18 +71,19 @@ export function createObservedTrades(db) {
   const latest = db.prepare('SELECT coalesce(max(revision),0) AS snapshot FROM observed_trades')
   const find = db.prepare(`SELECT revision, updated_at AS time, payload FROM observed_trades
     WHERE portfolio_id=? AND trade_key=? AND superseded_at_revision IS NULL`)
-  const insert = db.prepare('INSERT INTO observed_trades(portfolio_id, trade_key, updated_at, payload) VALUES (?,?,?,?)')
+  const insert = db.prepare('INSERT INTO observed_trades(portfolio_id, trade_key, updated_at, payload, observed_at) VALUES (?,?,?,?,?)')
   const supersede = db.prepare('UPDATE observed_trades SET superseded_at_revision=? WHERE revision=?')
   const scope = `FROM observed_trades WHERE portfolio_id=:portfolioId AND updated_at BETWEEN :startTime AND :endTime
-    AND revision<=:snapshot AND (superseded_at_revision IS NULL OR superseded_at_revision>:snapshot)`
+    AND revision<=:snapshot AND (superseded_at_revision IS NULL OR superseded_at_revision>:snapshot)
+    AND (:symbol = '' OR instr(upper(json_extract(payload, '$.symbol')), :symbol) > 0)`
   const count = db.prepare('SELECT count(*) AS total ' + scope)
-  const fields = 'SELECT trade_key AS observedId, revision, updated_at AS time, payload '
+  const fields = 'SELECT trade_key AS observedId, revision, updated_at AS time, payload, observed_at AS observedAt '
   const order = ' ORDER BY updated_at DESC, revision DESC LIMIT :limit'
   const firstPage = db.prepare(fields + scope + order)
   const nextPage = db.prepare(fields + scope + ' AND (updated_at,revision)<(:time,:revision)' + order)
   return {
-    record(portfolioId, { startTime, endTime, rows }) {
-      if (!portfolioIdValid(portfolioId) || !validWindow(startTime, endTime) || !Array.isArray(rows)) throw badQuery()
+    record(portfolioId, { startTime, endTime, rows, observedAt = Date.now() }) {
+      if (!portfolioIdValid(portfolioId) || !validWindow(startTime, endTime) || !validTime(observedAt) || !Array.isArray(rows)) throw badQuery()
       const occurrences = new Map()
       const changed = new Map()
       db.exec('BEGIN IMMEDIATE')
@@ -122,9 +124,9 @@ export function createObservedTrades(db) {
           }
           const payload = JSON.stringify(data)
           if (prior?.payload === payload) continue
-          const { lastInsertRowid } = insert.run(portfolioId, key, time, payload)
+          const { lastInsertRowid } = insert.run(portfolioId, key, time, payload, observedAt)
           if (prior) supersede.run(lastInsertRowid, prior.revision)
-          changed.set(key, { ...data, observedId: key })
+          changed.set(key, { ...data, observedId: key, observedAt })
         }
         db.exec('COMMIT')
       } catch (error) {
@@ -134,23 +136,26 @@ export function createObservedTrades(db) {
       return [...changed.values()]
     },
 
-    page({ portfolioId, startTime, endTime, pageSize = 10, cursor }) {
+    page({ portfolioId, startTime, endTime, pageSize = 10, cursor, symbol = '' }) {
       if (!portfolioIdValid(portfolioId) || !validWindow(startTime, endTime)
-        || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100) throw badQuery()
+        || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100 || typeof symbol !== 'string') throw badQuery()
+      const keyword = symbol.trim().toUpperCase()
+      const symbolKey = keyword ? createHash('sha256').update(keyword).digest('base64url') : undefined
       const { snapshot: current } = latest.get()
-      const boundary = cursor == null ? null : decodeCursor(cursor, portfolioId, startTime, endTime, current)
+      const boundary = cursor == null ? null : decodeCursor(cursor, portfolioId, startTime, endTime, current, symbolKey)
       const snapshot = boundary?.snapshot ?? current
-      const query = { portfolioId, startTime, endTime, snapshot }
+      const query = { portfolioId, startTime, endTime, snapshot, symbol: keyword }
       const { total } = count.get(query)
       const limit = pageSize + 1
       const rows = boundary ? nextPage.all({ ...query, ...boundary, limit }) : firstPage.all({ ...query, limit })
       const more = rows.length > pageSize
       if (more) rows.pop()
-      const list = rows.map(row => ({ ...JSON.parse(row.payload), observedId: row.observedId }))
+      const list = rows.map(({ payload, observedId, observedAt }) => ({ ...JSON.parse(payload), observedId, observedAt }))
       if (!more) return { list, total }
       const last = rows.at(-1)
-      const next = JSON.stringify([portfolioId, startTime, endTime, snapshot, last.time, last.revision])
-      return { list, total, cursor: Buffer.from(next).toString('base64url') }
+      const next = [portfolioId, startTime, endTime, snapshot, last.time, last.revision]
+      if (symbolKey) next.push(symbolKey)
+      return { list, total, cursor: Buffer.from(JSON.stringify(next)).toString('base64url') }
     },
   }
 }

@@ -74,6 +74,63 @@ test('backfills a 24-hour window and keeps polling with no browser requests', as
   assert.deepEqual(h.rows(), [trade(-day), trade(-1), trade(4_500), trade(9_900), trade(3_300), trade(12_000)])
 })
 
+test('the group and its trade detail preserve the first local observation across repeated polls', async t => {
+  const db = createLocalOrderDb(':memory:')
+  t.after(() => db.close())
+  const h = harness(t, db.observedTrades)
+  const row = trade(-174_000)
+  h.send(() => success([row], '-1', 1))
+  h.watch(['77'])
+  await h.sampler.poll()
+  h.at(5_000)
+  await h.sampler.poll()
+
+  const query = { portfolioId: '77', startTime: epoch - day, endTime: epoch + 5_000, pageSize: 1 }
+  const [group] = db.observedPositions.monitorPage(query).list
+  assert.equal(group.updatedAt, row.orderUpdateTime)
+  assert.equal(group.observedAt, epoch)
+  const [detail] = db.observedPositions.monitorDetails('77', group.groupId, group.revision, 1, 1).rows
+  assert.equal(detail.observedAt, epoch)
+  assert.equal(db.observedTrades.page(query).list[0].observedAt, epoch)
+})
+
+test('a slow copy request leaves the other portfolio free to poll at its own interval', async t => {
+  const db = createLocalOrderDb(':memory:')
+  t.after(() => db.close())
+  const held = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const h = harness(t, db.observedTrades, {
+    getCopyPortfolios: () => [{ id: '77', since: null }, { id: '88', since: null }],
+    getCopySignals: () => db.copySignals,
+  })
+  h.send(({ portfolioId }) => {
+    if (portfolioId === '77' && h.calls.length === 1) {
+      started.resolve()
+      return held.promise
+    }
+    return success([], '-1', 0)
+  })
+
+  const slow = h.sampler.poll()
+  try {
+    await started.promise
+    h.at(1_000)
+    await h.sampler.poll()
+    h.at(3_000)
+    await h.sampler.poll()
+    assert.deepEqual(h.calls.map(call => call.portfolioId), ['77', '88', '88'])
+    assert.equal(h.sampler.status(['88'])[0].lastSuccessAt, epoch + 3_000)
+    assert.equal(db.copySignals.status('77'), undefined)
+  } finally {
+    held.resolve(success([], '-1', 0))
+    await slow
+  }
+
+  h.at(4_000)
+  await h.sampler.poll()
+  assert.deepEqual(h.calls.map(call => call.portfolioId), ['77', '88', '88', '77'])
+})
+
 test('a background feed catches up after gaps without losing the overlap for late fills', async t => {
   const h = harness(t)
   h.watch(['1'])
@@ -180,6 +237,57 @@ test('positions update from an older opening arriving in a later order-history p
   assert.equal(status.lastPositionChangeAt, epoch + 5_000)
   assert.deepEqual(db.observedPositions.page('55', 1, 10).rows.map(row => row.closingPnl), [2])
   assert.equal(h.calls.length, 2)
+})
+
+test('an understated total can be verified by an empty page without losing signal rows', async t => {
+  const db = createLocalOrderDb(':memory:')
+  t.after(() => db.close())
+  const since = epoch - 10_000
+  const rows = Array.from({ length: 38 }, (_, i) => trade(-100 - i, { orderId: String(i) }))
+  const h = harness(t, db.observedTrades, { getCopyPortfolios: () => [{ id: '77', since }],
+    getCopySignals: () => db.copySignals })
+  h.send(({ indexValue }) => success(indexValue ? [] : rows, 'last-row', 29))
+
+  await h.sampler.poll()
+  assert.equal(h.sampler.status(['77'])[0].error, '')
+  assert.equal(db.copySignals.read('77', since, epoch), null)
+  assert.equal(db.observedTrades.page({ portfolioId: '77', startTime: since, endTime: epoch }).total, 38)
+  h.at(5_000)
+  await h.sampler.poll()
+  assert.equal(h.calls[1].indexValue, 'last-row')
+  assert.equal(db.copySignals.read('77', since, epoch).signals.length, 38)
+})
+
+test('a full page is followed even when Binance reports the same count as the page size', async t => {
+  const db = createLocalOrderDb(':memory:')
+  t.after(() => db.close())
+  const since = epoch - 10_000
+  const rows = Array.from({ length: 52 }, (_, i) => trade(-100 - i, { orderId: String(i) }))
+  const h = harness(t, db.observedTrades, { getCopyPortfolios: () => [{ id: '77', since }],
+    getCopySignals: () => db.copySignals })
+  h.send(({ indexValue }) => indexValue ? success(rows.slice(50), 'last-row', 52) : success(rows.slice(0, 50), 'page2', 50))
+
+  await h.sampler.poll()
+  assert.equal(db.copySignals.read('77', since, epoch), null)
+  h.at(5_000)
+  await h.sampler.poll()
+  assert.equal(h.calls[1].indexValue, 'page2')
+  assert.equal(db.copySignals.read('77', since, epoch).signals.length, 52)
+})
+
+test('a repeated cursor with more rows outstanding cannot publish a signal batch', async t => {
+  const db = createLocalOrderDb(':memory:')
+  t.after(() => db.close())
+  const since = epoch - 10_000
+  const h = harness(t, db.observedTrades, { getCopyPortfolios: () => [{ id: '77', since }],
+    getCopySignals: () => db.copySignals })
+  h.send(({ indexValue }) => success([trade(indexValue ? -2 : -1)], 'same-row', 3))
+
+  await h.sampler.poll()
+  h.at(5_000)
+  await h.sampler.poll()
+  assert.equal(db.copySignals.read('77', since, epoch), null)
+  assert.match(h.sampler.status(['77'])[0].error, /成交分页不完整/)
 })
 
 test('an incomplete sample cannot become a signal batch, and older managed closes are recovered in bounded windows', async t => {

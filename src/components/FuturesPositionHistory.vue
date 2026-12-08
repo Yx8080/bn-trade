@@ -3,23 +3,22 @@ import { computed, ref, watch } from 'vue'
 import { getFuturesPositionHistory, type Environment, type FuturesPositionHistory } from '../futures'
 import { formatReturnRate } from '../pnl'
 import { formatAmount, formatNumber, formatTradeTime } from '../trades'
+import ScrollingTable from './ScrollingTable.vue'
 
 const props = defineProps<{ token: string; environment: Environment; revision: number }>()
 const data = ref<FuturesPositionHistory | null>(null)
 const error = ref('')
 const retry = ref(0)
-const page = ref(1)
-const pageSizes = [10, 20, 50]
-const pageSize = ref(pageSizes[0])
-const pageCount = computed(() => Math.max(1, Math.ceil((data.value?.rows.length ?? 0) / pageSize.value)))
-const rows = computed(() => data.value?.rows.slice((page.value - 1) * pageSize.value, page.value * pageSize.value) ?? [])
+const batchSize = 20
+const visibleCount = ref(batchSize)
+const rows = computed(() => data.value?.rows.slice(0, visibleCount.value) ?? [])
 const incomplete = computed(() => data.value?.rows.some(row => row.openedAt === null))
 const amount = (value: string | null) => value === null ? null : Number(value)
 
 watch([() => props.token, () => props.environment, () => props.revision, retry], async ([token, environment], _, cleanup) => {
   data.value = null
   error.value = ''
-  page.value = 1
+  visibleCount.value = batchSize
   const controller = new AbortController()
   cleanup(() => controller.abort())
   try {
@@ -45,7 +44,8 @@ watch([() => props.token, () => props.environment, () => props.revision, retry],
     <p v-else-if="!data" class="blank-row" role="status">正在读取账户成交并核对仓位…</p>
     <template v-else>
       <p v-if="incomplete" class="notice warning" role="status">部分仓位的开仓成交超出币安可查询的历史范围，相关汇总显示为「—」。</p>
-      <div v-if="rows.length" class="table-scroll" tabindex="0" aria-label="完全平仓明细">
+      <ScrollingTable v-if="rows.length" label="完全平仓明细" :has-more="visibleCount < data.rows.length"
+        @more="visibleCount += batchSize">
         <table>
           <thead><tr>
             <th scope="col">合约</th><th scope="col">方向</th><th scope="col" class="numeric">已实现盈亏</th>
@@ -70,21 +70,10 @@ watch([() => props.token, () => props.environment, () => props.revision, retry],
             <td>{{ formatTradeTime(row.closedAt) }}</td>
           </tr></tbody>
         </table>
-      </div>
+      </ScrollingTable>
       <p v-else class="blank-row">最近 7 天没有完全平仓的仓位。</p>
       <div v-if="rows.length" class="ledger-footer history-footer">
         <span>共 {{ data.rows.length }} 个仓位 · 收益率按当前杠杆估算，手续费和资金费另计</span>
-        <div class="history-pages" role="group" aria-label="仓位历史分页">
-          <label class="history-page-size">
-            <span>每页</span>
-            <select v-model="pageSize" aria-label="每页条数" @change="page = 1">
-              <option v-for="size in pageSizes" :key="size" :value="size">{{ size }} 条</option>
-            </select>
-          </label>
-          <button type="button" class="btn small" :disabled="page === 1" @click="page--">上一页</button>
-          <span aria-live="polite">{{ page }} / {{ pageCount }}</span>
-          <button type="button" class="btn small" :disabled="page === pageCount" @click="page++">下一页</button>
-        </div>
       </div>
     </template>
   </section>
@@ -95,8 +84,5 @@ watch([() => props.token, () => props.environment, () => props.revision, retry],
 .position-history .notice { margin-inline: 20px; }
 .position-history table { min-width: 1000px; }
 .history-footer { flex-wrap: wrap; gap: 8px; }
-.history-pages { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.history-page-size { display: flex; align-items: center; gap: 6px; }
-.history-page-size select { min-height: 30px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink); font: inherit; }
 @media (max-width: 600px) { .history-info { padding-inline: 15px; } }
 </style>

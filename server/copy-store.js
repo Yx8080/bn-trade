@@ -27,8 +27,10 @@ export function createCopyStore(db) {
   const monitored = db.prepare(`${subscriptions} SELECT s.portfolio_id AS id, min(CASE WHEN s.since IS NOT NULL
     THEN coalesce(json_extract(t.state, '$.feeds."' || s.portfolio_id || '".since'), s.since) END) AS since
     FROM subscriptions AS s JOIN strategies AS t USING (user_id) WHERE s.portfolio_id IS NOT NULL GROUP BY s.portfolio_id`)
-  const wakeSignals = db.prepare(`${subscriptions} UPDATE copy_strategies SET next_check = 0
-    WHERE environment = ? AND runnable = 1 AND lease_until <= ? AND coalesce(json_extract(state, '$.retryAt'), 0) <= ?
+  const wakeSignals = db.prepare(`${subscriptions} UPDATE copy_strategies
+    SET next_check = CASE WHEN lease_until <= ? THEN 0 ELSE next_check END,
+    signal_wake_queued = (lease_until > ?)
+    WHERE environment = ? AND runnable = 1 AND coalesce(json_extract(state, '$.retryAt'), 0) <= ?
     AND user_id IN (SELECT user_id FROM subscriptions WHERE portfolio_id = ?)`)
   const exposed = db.prepare(`SELECT user_id AS userId, json_extract(p.value, '$.symbol') AS symbol,
     json_extract(p.value, '$.direction') AS direction, json_extract(p.value, '$.quantity') AS quantity,
@@ -44,11 +46,13 @@ export function createCopyStore(db) {
   const update = db.prepare(`UPDATE copy_strategies SET state = ?, runnable = ?, revision = revision + 1
     WHERE environment = ? AND user_id = ? AND revision = ?
     AND (? IS NULL OR (lease_owner = ? AND lease_until > ?))`)
-  const claim = db.prepare(`UPDATE copy_strategies SET lease_owner = ?, lease_until = ?
+  const claim = db.prepare(`UPDATE copy_strategies SET lease_owner = ?, lease_until = ?, signal_wake_queued = 0
     WHERE environment = ? AND user_id = ? AND runnable = 1 AND next_check <= ? AND lease_until <= ?`)
   const renew = db.prepare(`UPDATE copy_strategies SET lease_until = ?
     WHERE environment = ? AND user_id = ? AND lease_owner = ? AND lease_until > ?`)
-  const release = db.prepare(`UPDATE copy_strategies SET lease_owner = NULL, lease_until = 0, next_check = ?
+  const release = db.prepare(`UPDATE copy_strategies
+    SET lease_owner = NULL, lease_until = 0, signal_wake_queued = 0,
+    next_check = CASE WHEN signal_wake_queued = 1 AND coalesce(json_extract(state, '$.retryAt'), 0) <= ? THEN 0 ELSE ? END
     WHERE environment = ? AND user_id = ? AND lease_owner = ?`)
   const execution = db.prepare(`INSERT INTO copy_executions
     (environment, user_id, client_id, order_id, portfolio_id, key_identity, symbol, direction, kind, time, quantity, price)
@@ -89,7 +93,7 @@ export function createCopyStore(db) {
       return list.all(environment, now, now, ...ownerFilter(owners)).map(row => row.user_id)
     },
     monitoredPortfolios: environment => monitored.all(environment),
-    wakeSignals: (environment, portfolioId, now) => wakeSignals.run(environment, environment, now, now, portfolioId).changes > 0,
+    wakeSignals: (environment, portfolioId, now) => wakeSignals.run(environment, now, now, environment, now, portfolioId).changes > 0,
     exposures: (environment, now, owners) => exposed.all(environment, now, ...ownerFilter(owners)),
     wakeRisk: (environment, id, now) => wake.run(environment, id, now, now).changes === 1,
     claim(environment, id, owner, now) {
@@ -99,7 +103,7 @@ export function createCopyStore(db) {
       return renew.run(now + 90_000, environment, id, owner, now).changes === 1
     },
     release(environment, id, owner, nextCheck) {
-      release.run(nextCheck, environment, id, owner)
+      release.run(Date.now(), nextCheck, environment, id, owner)
     },
     write(environment, id, state, revision, owner = null, fill) {
       const data = JSON.stringify(state)

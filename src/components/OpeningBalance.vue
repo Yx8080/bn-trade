@@ -5,7 +5,7 @@ import { amountFromBalance, type OpeningFunds } from '../opening-funds'
 import { formatNumber, formatTradeTime } from '../trades'
 
 const props = defineProps<{ funds: OpeningFunds; slider?: boolean; selectedAmount?: number | null }>()
-const emit = defineEmits<{ select: [amount: number]; refresh: []; connect: [] }>()
+const emit = defineEmits<{ select: [amount: number]; refresh: [] }>()
 const stops = [0, 25, 50, 75, 100]
 const stopList = useId()
 const percent = ref(0)
@@ -42,8 +42,7 @@ function selectPercent(event: Event) {
         <span v-else-if="funds.state === 'disconnected'">—</span>
         <span v-else role="status">{{ funds.state === 'loading' ? '读取中…' : '读取失败' }}</span>
       </span>
-      <button v-if="funds.state === 'disconnected'" type="button" class="text-button" @click="emit('connect')">连接账户</button>
-      <div v-else class="funds-tools">
+      <div v-if="funds.state !== 'disconnected'" class="funds-tools">
         <span v-if="funds.state === 'loading' && funds.updatedAt">更新中…</span>
         <time v-else-if="funds.updatedAt" :datetime="new Date(funds.updatedAt).toISOString()"
           :title="formatTradeTime(funds.updatedAt) + ' UTC+8'">{{ formatTradeTime(funds.updatedAt).slice(-8) }} 更新</time>

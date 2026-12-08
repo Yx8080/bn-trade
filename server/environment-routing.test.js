@@ -8,7 +8,8 @@ import { createApiMiddleware } from './api.js'
 async function serve(t, env, exchange) {
   const localFetch = globalThis.fetch.bind(globalThis)
   t.mock.method(globalThis, 'fetch', exchange)
-  const api = createApiMiddleware({ env: { ...env, NO_PROXY: '*' }, databaseFile: ':memory:' })
+  const api = createApiMiddleware({ env: { ...env, NO_PROXY: '*' }, databaseFile: ':memory:',
+    openWebSocket() { throw new Error('Exchange WebSocket unavailable in REST fixture') } })
   const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()))
   t.after(async () => {
     await new Promise(resolve => server.close(resolve))

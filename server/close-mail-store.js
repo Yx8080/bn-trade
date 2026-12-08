@@ -1,5 +1,7 @@
-const day = 86_400_000
+const freshnessMs = 5 * 60_000
+const retryDelayMs = 15_000
 const deliveryLease = 120_000
+const maxDeliveryAttempts = 2
 
 export function createCloseMailStore(db) {
   const removeUnwatched = db.prepare(`DELETE FROM monitor_mail_sources
@@ -15,6 +17,7 @@ export function createCloseMailStore(db) {
     LEFT JOIN monitor_mail_deliveries d ON (d.mailbox,d.portfolio_id,d.trade_key)=(s.mailbox,o.portfolio_id,o.trade_key)
     WHERE s.mailbox=? AND o.superseded_at_revision IS NULL AND o.updated_at >= max(?,s.since)
       AND o.updated_at <= ? AND d.sent_at IS NULL AND coalesce(d.next_attempt,0) <= ?
+      AND coalesce(d.attempts,0) < ?
       AND (o.payload ->> '$.positionSide') IN ('LONG','SHORT') AND (o.payload ->> '$.side') IN ('BUY','SELL')
       AND (o.updated_at > a.since
         OR (o.payload ->> '$.positionSide'='LONG' AND o.payload ->> '$.side'='SELL')
@@ -39,7 +42,7 @@ export function createCloseMailStore(db) {
         enableOpenings.run(mailbox, now)
         removeUnwatched.run(mailbox, ids)
         addNew.run(mailbox, now, ids)
-        const row = next.get(mailbox, now - day, now, now)
+        const row = next.get(mailbox, now - freshnessMs, now, now, maxDeliveryAttempts)
         let job
         if (row) {
           const reservedUntil = now + deliveryLease
@@ -55,6 +58,10 @@ export function createCloseMailStore(db) {
       }
     },
     sent: (job, now) => sent.run(now, ...key(job)),
-    retry: (job, now) => retry.run(now + Math.min(900_000, 15_000 * 2 ** Math.min(6, job.attempts - 1)), ...key(job)),
+    retry(job, now) {
+      const nextAttempt = now + retryDelayMs
+      if (job.attempts >= maxDeliveryAttempts || job.trade.orderUpdateTime < nextAttempt - freshnessMs) return false
+      return retry.run(nextAttempt, ...key(job)).changes > 0
+    },
   }
 }

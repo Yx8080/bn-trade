@@ -1,3 +1,4 @@
+import { exactAmount } from './observed-trades.js'
 import { isPlatformManualPosition } from './position-sources.js'
 import { futuresBase, getFuturesPositionMode } from '../worker/futures.js'
 import { prepareOpeningNotional } from '../worker/futures-equity.js'
@@ -29,6 +30,29 @@ function positionRows(risk, mode, symbol) {
     seen.add(key)
   }
   return risk
+}
+
+function protectedEntryPrice(direction, entry, rules) {
+  const { minPrice, maxPrice, tickSize } = rules.priceFilter ?? {}
+  const tick = units(tickSize)
+  if (tick <= 0n) throw invalidData()
+  let lead
+  try { lead = units(entry.leadPrice) } catch { /* handled below */ }
+  if (!lead || exactAmount(decimal(lead)) !== exactAmount(entry.leadPrice)) {
+    throw new ApiError(409, 'COPY_INVALID_LEAD_PRICE', '带单成交价无法核实。')
+  }
+  const bps = BigInt(Math.round(entry.maxSlippagePercent * 100))
+  const buying = direction === 'LONG'
+  const numerator = lead * (buying ? 10_000n + bps : 10_000n - bps)
+  const denominator = tick * 10_000n
+  const minimum = units(minPrice)
+  const maximum = units(maxPrice)
+  // Round buy caps down and sell floors up so tick size cannot widen the limit.
+  const price = (buying ? numerator / denominator : (numerator + denominator - 1n) / denominator) * tick
+  if (!price || price < minimum || (maximum && price > maximum)) {
+    throw new ApiError(409, 'COPY_PRICE_OUTSIDE_LIMIT', '按带单价计算的限价超出合约允许范围。')
+  }
+  return price
 }
 
 export function createCopyExchange(env, user, environment) {
@@ -108,27 +132,32 @@ export function createCopyExchange(env, user, environment) {
     }
   }
 
-  async function openingPrices(symbol) {
+  async function openingPrices(symbol, direction, limit) {
     const options = { params: { symbol } }
     const [ticker, mark] = await Promise.all([
-      binanceRequest(env, base, '/fapi/v2/ticker/price', options),
+      binanceRequest(env, base, limit == null ? '/fapi/v2/ticker/price' : '/fapi/v1/ticker/bookTicker', options),
       binanceRequest(env, base, '/fapi/v1/premiumIndex', options),
     ])
-    if (ticker.symbol !== symbol || mark.symbol !== symbol || !isPositiveDecimal(ticker.price) || !isPositiveDecimal(mark.markPrice)) throw invalidData()
-    return { price: units(ticker.price), mark: units(mark.markPrice) }
+    const quote = limit == null ? ticker.price : direction === 'LONG' ? ticker.askPrice : ticker.bidPrice
+    if (ticker.symbol !== symbol || mark.symbol !== symbol || !isPositiveDecimal(quote) || !isPositiveDecimal(mark.markPrice)) throw invalidData()
+    const price = units(quote)
+    if (limit != null && (direction === 'LONG' ? price > limit : price < limit)) {
+      throw new ApiError(409, 'COPY_PRICE_OUTSIDE_LIMIT', '盘口价 ' + quote + ' 已越过限价 ' + decimal(limit) + '。')
+    }
+    return { price: limit != null && limit > price ? limit : price, mark: units(mark.markPrice), limit }
   }
 
-  function openingQuantity(notional, rules, { price, mark }) {
+  function openingQuantity(notional, rules, { price, mark, limit }) {
     const quantity = sizeMarketOrder(notional * scale / price, rules)
-    if (quantity * mark < rules.minNotional * scale) {
-      throw new ApiError(400, 'COPY_MIN_NOTIONAL', '跟单金额低于该合约的最低市价单名义价值。')
+    if (quantity * (limit ?? mark) < rules.minNotional * scale) {
+      throw new ApiError(400, 'COPY_MIN_NOTIONAL', '跟单金额低于该合约的最低下单名义价值。')
     }
     return quantity
   }
 
-  async function prepareLeveragedOpening(symbol, sizingMode, amount, leverage, rules) {
+  async function prepareLeveragedOpening(symbol, sizingMode, amount, leverage, rules, opening) {
     const [prices, sizing, limits] = await Promise.all([
-      openingPrices(symbol), prepareOpeningNotional(env, base, user, sizingMode, amount),
+      opening(), prepareOpeningNotional(env, base, user, sizingMode, amount),
       readCopyLeverageLimits(env, base, user, symbol),
     ])
     const requested = typeof leverage === 'object' ? leverage[limits.tiers[0].leverage]
@@ -141,35 +170,41 @@ export function createCopyExchange(env, user, environment) {
     return { leverage: selected, quantity: decimal(quantity) }
   }
 
-  async function submit(symbol, direction, amount, clientOrderId, closing, leverage, sizingMode, guard) {
+  async function submit(symbol, direction, amount, clientOrderId, closing, leverage, sizingMode, guard, limitEntry) {
     const positionSide = guard?.positionSide ?? 'BOTH'
     let params
     let prepareOpening
+    const reserve = () => reserveOrder(env, environment, 'futures', user.id, clientOrderId)
     try {
       requireSymbol(symbol)
       if (!['LONG', 'SHORT'].includes(direction) || (positionSide !== 'BOTH' && positionSide !== direction) || !isClientOrderId(clientOrderId)
         || !Number.isFinite(Number(amount)) || Number(amount) <= 0) {
         throw new ApiError(400, 'INVALID_COPY_ORDER', '跟单方向、金额或订单号无效。')
       }
-      const rules = await symbolRules(env, base, symbol)
+      const type = limitEntry ? 'LIMIT' : 'MARKET'
+      const rules = await symbolRules(env, base, symbol, type)
+      const limit = limitEntry ? protectedEntryPrice(direction, limitEntry, rules) : undefined
+      const opening = () => openingPrices(symbol, direction, limit)
       let quantity
       if (closing) {
         quantity = sizeMarketOrder(units(amount), rules)
       } else if (leverage != null) {
-        prepareOpening = () => prepareLeveragedOpening(symbol, sizingMode, amount, leverage, rules)
+        prepareOpening = () => prepareLeveragedOpening(symbol, sizingMode, amount, leverage, rules, opening)
       } else {
         const notional = sizedNotional(sizingMode, amount)
-        quantity = openingQuantity(notional, rules, await openingPrices(symbol))
+        if (limitEntry) prepareOpening = async () => ({ quantity: decimal(openingQuantity(notional, rules, await opening())) })
+        else quantity = openingQuantity(notional, rules, await opening())
       }
       const side = (direction === 'LONG') !== closing ? 'BUY' : 'SELL'
-      params = { symbol, positionSide, side, type: 'MARKET',
-        newClientOrderId: clientOrderId, newOrderRespType: 'RESULT' }
+      params = { symbol, positionSide, side, type,
+        newClientOrderId: clientOrderId, newOrderRespType: 'RESULT',
+        ...(limitEntry && { price: decimal(limit), timeInForce: 'IOC' }) }
       if (quantity !== undefined) {
         params.quantity = decimal(quantity)
         if (!isPositiveDecimal(params.quantity)) throw invalidData()
       }
       if (closing && positionSide === 'BOTH') params.reduceOnly = 'true'
-      reserveOrder(env, environment, 'futures', user.id, clientOrderId)
+      if (!limitEntry) reserve()
     } catch (error) {
       if (error.code !== 'ORDER_UNKNOWN') error.definite = true
       throw error
@@ -180,11 +215,14 @@ export function createCopyExchange(env, user, environment) {
         if (guard) await checkPosition(symbol, positionSide, guard)
         return prepared
       } : undefined
-      const result = await submitFuturesOrder(env, base, user, params, undefined, preflight)
-      if ((positionSide !== 'BOTH' || result.positionSide != null) && result.positionSide !== positionSide) throw unknownOrder()
-      return { ...orderResult(result, symbol, clientOrderId, params), positionSide }
+      const result = await submitFuturesOrder(env, base, user, params, undefined, preflight,
+        limitEntry && { deadline: limitEntry.deadline, beforeSend: reserve })
+      if (((positionSide !== 'BOTH' || result.positionSide != null) && result.positionSide !== positionSide)
+        || (limitEntry && result.timeInForce !== 'IOC')) throw unknownOrder()
+      return { ...orderResult(result, symbol, clientOrderId, params), positionSide, ...(limitEntry && { timeInForce: result.timeInForce }) }
     } catch (error) {
       // A duplicate can refer to an accepted earlier submission. Unknown status and unrecognized gateway errors require lookup.
+      if (error?.code === 'ORDER_DB_UNAVAILABLE') error.definite = true
       if (error instanceof ApiError && error.status >= 400 && error.status < 500 && /^-\d+$/.test(error.code)
         && !['-4111', '-4116'].includes(error.code) && !/duplicat/i.test(error.message)) error.definite = true
       throw error
@@ -194,14 +232,15 @@ export function createCopyExchange(env, user, environment) {
   return {
     positions,
     isPlatformManualPosition: actual => isPlatformManualPosition(env, user, environment, actual),
-    open: (symbol, direction, amount, id, leverage, sizingMode = 'notional', guard) =>
-      submit(symbol, direction, amount, id, false, leverage, sizingMode, guard),
+    open: (symbol, direction, amount, id, leverage, sizingMode = 'notional', guard, limitEntry) =>
+      submit(symbol, direction, amount, id, false, leverage, sizingMode, guard, limitEntry),
     close: (symbol, direction, quantity, id, guard) => submit(symbol, direction, quantity, id, true, undefined, undefined, guard),
     async lookup(symbol, clientOrderId) {
       requireSymbol(symbol)
       if (!isClientOrderId(clientOrderId)) throw new ApiError(400, 'INVALID_ORDER_ID', '客户订单号无效。')
       const result = await binanceRequest(env, base, '/fapi/v1/order', { credentials: user, params: { symbol, origClientOrderId: clientOrderId } })
-      return { ...orderResult(result, symbol, clientOrderId), positionSide: result.positionSide }
+      return { ...orderResult(result, symbol, clientOrderId), positionSide: result.positionSide,
+        ...(result.type === 'LIMIT' && { timeInForce: result.timeInForce }) }
     },
     async fills(symbol, orderId) {
       requireSymbol(symbol)

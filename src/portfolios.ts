@@ -1,4 +1,6 @@
-import { defaultLeadPortfolios } from '../shared/lead-portfolios.js'
+import { defaultLeadPortfolios, isBinancePortfolioId, okxLeadCode } from '../shared/lead-portfolios.js'
+
+export type LeadExchange = 'binance' | 'okx'
 
 export interface LeadPortfolio {
   id: string
@@ -15,7 +17,7 @@ function normalize(value: unknown[]) {
   for (const item of value) {
     if (!item || typeof item !== 'object' || !('id' in item)) continue
     const { id } = item
-    if (typeof id !== 'string' || !/^\d+$/.test(id) || seen.has(id)) continue
+    if (typeof id !== 'string' || (!isBinancePortfolioId(id) && !okxLeadCode(id)) || seen.has(id)) continue
     const name = 'name' in item && typeof item.name === 'string' ? item.name.trim() : ''
     entries.push({ id, name })
     seen.add(id)

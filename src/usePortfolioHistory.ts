@@ -1,37 +1,35 @@
 import { computed, ref } from 'vue'
 import type { LeadPortfolio } from './portfolios'
-import { DAY_MS, fetchObservationStatus, fetchObservedTrades, shanghaiDate, tradeDirection,
-  type ObservedTrade, type ObservationStatus, type TradeQuery } from './trades'
+import { fetchObservationStatus, fetchObservedPositionGroups, fetchPositionPnl,
+  type ObservedPositionGroup, type ObservedPositionStatus, type ObservationStatus, type PositionPnlSummary } from './trades'
 
 interface PortfolioResult {
   id: string
-  records: ObservedTrade[]
-  nextPage?: { cursor: string; range: DateRange }
+  records: ObservedPositionGroup[]
+  nextPage?: { cursor: string; endTime: number }
   loading: boolean
   paging: boolean
   loaded: boolean
   error: string
+  pagingError: string
   observation?: ObservationStatus
   refreshedAt: number
 }
 
-type DateRange = Pick<TradeQuery, 'startTime' | 'endTime'>
-const dayStart = (date: string) => Date.parse(date + 'T00:00:00+08:00')
 const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : '暂时无法连接本地服务。'
 
 export function usePortfolioHistory(entries: LeadPortfolio[]) {
-  const now = ref(Date.now())
-  const today = computed(() => shanghaiDate(now.value))
-  const startDate = ref(shanghaiDate(now.value - DAY_MS))
-  const endDate = ref(today.value)
-  const query = ref<DateRange | 'recent'>('recent')
+  const symbolInput = ref('')
+  const symbolFilter = ref('')
+  const positionStatus = ref<ObservedPositionStatus | ''>('open')
   const portfolios = ref<PortfolioResult[]>(entries.map(({ id }) => ({
-    id, records: [], loading: false, paging: false, loaded: false, error: '', refreshedAt: 0,
+    id, records: [], loading: false, paging: false, loaded: false, error: '', pagingError: '', refreshedAt: 0,
   })))
   const names = new Map(entries.filter(entry => entry.name).map(entry => [entry.id, entry.name]))
   const portfolioName = (id: string) => names.get(id) ?? id
-  const error = ref('')
   const statusError = ref('')
+  const positionPnl = ref<PositionPnlSummary>()
+  const positionPnlError = ref('')
   const pinnedAt = ref<number>()
   const pinned = computed(() => pinnedAt.value !== undefined)
   const loading = computed(() => portfolios.value.some(p => p.loading))
@@ -44,40 +42,48 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
     }
     return updated
   })
-  const tradeRecords = computed(() => portfolios.value.flatMap(portfolio => portfolio.records.flatMap(record => {
-    if (query.value === 'recent' && record.orderUpdateTime < (pinnedAt.value ?? now.value) - DAY_MS) return []
-    const direction = tradeDirection(record)
-    return direction ? [{ ...record, direction, portfolioId: portfolio.id }] : []
-  })).sort((a, b) => b.orderUpdateTime - a.orderUpdateTime))
+  const positionGroups = computed(() => portfolios.value.flatMap(portfolio => portfolio.records
+    .map(record => ({ ...record, portfolioId: portfolio.id }))).sort((a, b) => b.updatedAt - a.updatedAt))
 
   let reads = new AbortController()
   let visit: AbortController | undefined
   let timer: number | undefined
+  let manualRevision = 0
+  let reloadPositionPnl: (() => Promise<void>) | undefined
+
+  function updateManualPosition(portfolioId: string) {
+    const refresh = portfolios.value.filter(portfolio => portfolio.id === portfolioId || portfolio.loading)
+    cancelReads()
+    for (const portfolio of refresh) void read(portfolio)
+    manualRevision++
+    void reloadPositionPnl?.()
+  }
 
   async function read(portfolio: PortfolioResult, more = false) {
     const next = more ? portfolio.nextPage : undefined
     if (portfolio.loading || (more && !next)) return
     const signal = reads.signal
-    const endTime = Date.now()
-    const range = next?.range ?? (query.value === 'recent' ? { startTime: endTime - DAY_MS, endTime } : query.value)
+    const endTime = next?.endTime ?? pinnedAt.value ?? Date.now()
     const sampledAt = portfolio.observation?.lastSuccessAt ?? 0
     portfolio.loading = true
     portfolio.paging = more
     try {
-      const page = await fetchObservedTrades({ ...range, portfolioId: portfolio.id }, next?.cursor, signal)
+      const page = await fetchObservedPositionGroups({ portfolioId: portfolio.id, startTime: 0, endTime,
+        symbol: symbolFilter.value, status: positionStatus.value || undefined }, next?.cursor, signal)
       if (signal.aborted) return
       if (next) {
-        const existing = new Set(portfolio.records.map(row => row.observedId))
-        portfolio.records.push(...page.list.filter(row => !existing.has(row.observedId)))
+        const existing = new Set(portfolio.records.map(row => row.groupId))
+        portfolio.records.push(...page.list.filter(row => !existing.has(row.groupId)))
       } else {
         portfolio.records = page.list
+        portfolio.refreshedAt = sampledAt
+        portfolio.error = ''
       }
-      portfolio.nextPage = page.cursor ? { cursor: page.cursor, range } : undefined
+      portfolio.nextPage = page.cursor ? { cursor: page.cursor, endTime } : undefined
       portfolio.loaded = true
-      portfolio.refreshedAt = sampledAt
-      portfolio.error = ''
+      portfolio.pagingError = ''
     } catch (cause) {
-      if (!signal.aborted) portfolio.error = errorMessage(cause)
+      if (!signal.aborted) portfolio[next ? 'pagingError' : 'error'] = errorMessage(cause)
     } finally {
       if (!signal.aborted) {
         portfolio.loading = false
@@ -95,57 +101,34 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
     }
   }
 
-  function applyRange(range: DateRange | 'recent') {
+  function search() {
     cancelReads()
-    query.value = range
+    symbolFilter.value = symbolInput.value.trim()
     pinnedAt.value = undefined
     for (const portfolio of portfolios.value) {
       portfolio.records = []
       portfolio.nextPage = undefined
       portfolio.loaded = false
       portfolio.error = ''
+      portfolio.pagingError = ''
       portfolio.refreshedAt = 0
       void read(portfolio)
     }
   }
 
-  function showRecent() {
-    now.value = Date.now()
-    startDate.value = shanghaiDate(now.value - DAY_MS)
-    endDate.value = today.value
-    error.value = ''
-    applyRange('recent')
+  function selectStatus(status: ObservedPositionStatus | '') {
+    if (positionStatus.value === status) return
+    positionStatus.value = status
+    search()
   }
 
-  function search() {
-    now.value = Date.now()
-    const startTime = dayStart(startDate.value)
-    const endDay = dayStart(endDate.value)
-    if (!Number.isFinite(startTime) || !Number.isFinite(endDay) || startTime > endDay || endDate.value > today.value) {
-      error.value = '请选择有效的日期范围，结束日期最晚为今天。'
-      return
-    }
-    error.value = ''
-    applyRange({ startTime, endTime: endDay + DAY_MS - 1 })
-  }
-
-  function loadMore(selected = '') {
+  function loadMore(selected = '', scrolled = true) {
     const next = portfolios.value.filter(p => p.nextPage && (!selected || p.id === selected))
-    if (loading.value || !next.length) return
-    // Stay on this SQLite snapshot while the user pages through it.
-    pinnedAt.value ??= now.value
-    for (const portfolio of next) void read(portfolio, true)
-  }
-
-  function updateClock() {
-    const previous = now.value
-    const previousDay = today.value
-    now.value = Date.now()
-    if (today.value !== previousDay && query.value === 'recent' && !pinned.value &&
-      endDate.value === previousDay && startDate.value === shanghaiDate(previous - DAY_MS)) {
-      startDate.value = shanghaiDate(now.value - DAY_MS)
-      endDate.value = today.value
-    }
+    if (!visit || loading.value || !next.length) return
+    // Keep the snapshot in place once the user scrolls through it.
+    if (scrolled) pinnedAt.value ??= Date.now()
+    const failed = next.filter(portfolio => portfolio.pagingError)
+    for (const portfolio of failed.length ? failed : next) void read(portfolio, true)
   }
 
   function start() {
@@ -156,12 +139,33 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
     for (let i = 0; i < portfolios.value.length; i += 100) {
       groups.push(portfolios.value.slice(i, i + 100))
     }
-    updateClock()
     if (!pinned.value) for (const portfolio of portfolios.value) void read(portfolio)
+    const ids = entries.map(({ id }) => id)
+    let lastPnlVersion: string | undefined
+    let readingPnl = false
+
+    async function refreshPositionPnl() {
+      const revision = manualRevision
+      const version = [revision, ...portfolios.value.map(p => p.observation?.lastPositionChangeAt ?? 0)].join(',')
+      if (readingPnl || version === lastPnlVersion) return
+      readingPnl = true
+      try {
+        const summary = await fetchPositionPnl(ids, controller.signal)
+        if (controller.signal.aborted || revision !== manualRevision) return
+        positionPnl.value = summary
+        positionPnlError.value = ''
+        lastPnlVersion = version
+      } catch (cause) {
+        if (!controller.signal.aborted) positionPnlError.value = errorMessage(cause)
+      } finally {
+        readingPnl = false
+        if (!controller.signal.aborted && revision !== manualRevision) void refreshPositionPnl()
+      }
+    }
+    reloadPositionPnl = refreshPositionPnl
 
     async function refreshStatus() {
       if (controller.signal.aborted) return
-      updateClock()
       const results = await Promise.allSettled(groups.map(async group => {
         const statuses = await fetchObservationStatus(group.map(p => p.id), controller.signal)
         if (controller.signal.aborted) return
@@ -169,13 +173,13 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
         for (const portfolio of group) {
           const status = byId.get(portfolio.id)
           portfolio.observation = status
-          if (!pinned.value && status?.lastSuccessAt && status.lastSuccessAt !== portfolio.refreshedAt &&
-            (query.value === 'recent' || query.value.endTime >= status.startedAt - DAY_MS)) void read(portfolio)
+          if (!pinned.value && status?.lastSuccessAt && status.lastSuccessAt !== portfolio.refreshedAt) void read(portfolio)
         }
       }))
       if (!controller.signal.aborted) {
         const failed = results.find(result => result.status === 'rejected')
         statusError.value = failed ? errorMessage(failed.reason) : ''
+        void refreshPositionPnl()
         timer = window.setTimeout(refreshStatus, 8_000)
       }
     }
@@ -185,12 +189,13 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
   function stop() {
     visit?.abort()
     visit = undefined
+    reloadPositionPnl = undefined
     window.clearTimeout(timer)
     cancelReads()
     statusError.value = ''
     for (const portfolio of portfolios.value) portfolio.observation = undefined
   }
 
-  return { startDate, endDate, today, query, portfolios, error, statusError, paging, loading,
-    pinned, tradeRecords, updatedAtById, search, showRecent, loadMore, start, stop, portfolioName }
+  return { symbolInput, symbolFilter, positionStatus, portfolios, statusError, positionPnl, positionPnlError, paging, loading,
+    pinned, positionGroups, updatedAtById, search, selectStatus, loadMore, start, stop, updateManualPosition, portfolioName }
 }

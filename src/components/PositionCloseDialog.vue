@@ -23,7 +23,7 @@ const receipt = ref<OrderResult | null>(null)
 const key = computed(() => pendingOrderKey(props.session.id, props.session.environment, 'futures-close'))
 const pending = ref<PendingOrder | null>(readPending(key.value))
 const verificationStatus = computed(() => {
-  if (!props.token) return '重新连接币安账户后将自动继续核实。'
+  if (!props.token) return '本地币安账户就绪后将自动继续核实。'
   return verificationDelayed.value ? '暂未核实平仓结果，系统会自动重试。' : '正在向币安核实平仓结果…'
 })
 let active = true

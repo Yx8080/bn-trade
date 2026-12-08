@@ -53,8 +53,12 @@ async function start() {
     console.error('交易工作台启动失败。', error.message)
     process.exitCode = 1
   })
-  process.once('SIGINT', () => server.close())
-  process.once('SIGTERM', () => server.close())
+  function stop() {
+    void api.closeStreams()
+    server.close()
+  }
+  process.once('SIGINT', stop)
+  process.once('SIGTERM', stop)
   server.listen(port, host, () => {
     const address = server.address()
     const hostname = address.family === 'IPv6' ? '[' + address.address + ']' : address.address

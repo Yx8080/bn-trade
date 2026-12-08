@@ -151,8 +151,10 @@ test('one monitor notifies every matching strategy only after a complete sample,
   assert.deepEqual(market.orders, [])
   await tick()
   assert.deepEqual(market.orders.map(({ scope, kind }) => [scope, kind]), [['live/' + a.id, 'open']])
+  reply = () => ({ list: [opened, ignored], total: 2 })
   await tick(4_000)
-  assert.deepEqual(calls.map(({ portfolioId }) => portfolioId), ['101', '101', '101'])
+  assert.ok(calls.every(({ portfolioId }) => portfolioId === '101'))
+  assert.equal(calls[2].indexValue, 'page2')
   assert.equal(calls[1].endTime, calls[2].endTime)
   assert.deepEqual(market.orders.map(({ scope, kind }) => [scope, kind]), [[`live/${a.id}`, 'open'], [`live/${b.id}`, 'open']])
 
@@ -176,9 +178,32 @@ test('one monitor notifies every matching strategy only after a complete sample,
   reply = () => ({ list: [closed], total: 1 })
   await tick(1_000)
   await tick(4_000)
+  await tick(1_000)
   assert.deepEqual(market.orders.slice(2).map(({ scope, kind }) => [scope, kind]), [[`live/${a.id}`, 'close'], [`live/${b.id}`, 'close']])
-  assert.equal(calls.length, 5)
+  assert.ok(calls.at(-1).endTime >= closed.orderUpdateTime)
   assert.equal(market.observed.some(([, request]) => request === 'signals'), false)
+})
+
+test('a signal published during a leased tick is ready immediately after release and still honors a retry deadline', async t => {
+  const { launch } = await harness(t)
+  const { db, service } = launch()
+  await json(service, 'copy', undefined, begin)
+  const environment = 'live'
+  const [ownerId] = db.ready(environment, epoch)
+  assert(ownerId)
+  assert.equal(db.claim(environment, ownerId, 'worker-one', epoch), true)
+  assert.equal(db.wakeSignals(environment, '101', epoch), true)
+  assert.deepEqual(db.ready(environment, epoch), [])
+  db.release(environment, ownerId, 'worker-one', epoch + 5_000)
+  assert.deepEqual(db.ready(environment, epoch), [ownerId])
+
+  assert.equal(db.claim(environment, ownerId, 'worker-two', epoch), true)
+  db.wakeSignals(environment, '101', epoch)
+  const record = db.read(environment, ownerId)
+  record.state.retryAt = epoch + 20_000
+  assert.equal(db.write(environment, ownerId, record.state, record.revision, 'worker-two'), true)
+  db.release(environment, ownerId, 'worker-two', record.state.retryAt)
+  assert.deepEqual(db.ready(environment, epoch), [])
 })
 
 test('a saved monitor warning is removed from the current status while execution errors remain', async t => {
@@ -231,6 +256,9 @@ test('copy config validates the leader set and leverage, and an equivalent selec
     { leverage: [] }, { leverage: { 125: 25 } }, { leverage: { 20: 21 } }, { leverage: { 50: 1.5 } }, { leverage: { 150: '50' } },
     { manualPositionPolicy: 'adopt' }, { manualPositionPolicy: true }, { manualPositionPolicy: null },
     { sizingMode: 'equityPercent', amount: 101 }, { sizingMode: 'equityPercent', amount: 0 },
+    { lateEntry: true }, { lateEntry: { maxDelaySeconds: 301, maxSlippagePercent: 0.5 } },
+    { lateEntry: { maxDelaySeconds: 240, maxSlippagePercent: 100 } },
+    { lateEntry: { maxDelaySeconds: 240, maxSlippagePercent: 0.001 } },
     { portfolioIds: undefined, portfolioId: '101', sizingMode: 'margin', leverage: null },
   ]) {
     const response = await service.fetch(packet('copy', undefined, { ...begin, config: { ...plan, ...invalid } }))
@@ -238,11 +266,13 @@ test('copy config validates the leader set and leverage, and an equivalent selec
   }
   plan.sizingMode = 'equityPercent'
   plan.manualPositionPolicy = 'add'
+  plan.lateEntry = { maxDelaySeconds: 240, maxSlippagePercent: 0.5 }
   const active = await json(service, 'copy', undefined, { ...begin, config: plan })
   assert.deepEqual(active.config.portfolioIds, ['101', '202'])
   assert.equal(active.config.leverage, 150)
   assert.equal(active.config.sizingMode, 'equityPercent')
   assert.equal((await json(service, 'copy')).config.manualPositionPolicy, 'add')
+  assert.deepEqual((await json(service, 'copy')).config.lateEntry, plan.lateEntry)
   assert.equal((await json(service, 'copy', undefined, { ...begin, config: { ...plan, portfolioIds: ['202', '101'] } })).enabled, true)
   assert.equal((await service.fetch(packet('copy', undefined, { ...begin, config: { ...plan, leverage: 6 } }))).status, 409)
   assert.equal((await service.fetch(packet('copy', undefined, { ...begin, config: { ...plan, manualPositionPolicy: 'skip' } }))).status, 409)

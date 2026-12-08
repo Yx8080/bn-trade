@@ -13,9 +13,10 @@ npm run dev
 
 Open the local address printed by Vite, which defaults to `http://127.0.0.1:5173`. The app connects to Binance live trading accounts. This README translates the app's Chinese interface labels into English.
 
-1. **Watch public fills.** Open **Lead Trader Monitor → Manage Portfolios → Add Portfolio**. Enter a Binance futures lead trader's portfolio URL or the numeric ID after `/lead-details/`, then click **Save Portfolios**. The server collects fills in the background, and the monitor reads them from SQLite. [Example Binance portfolio](https://www.binance.com/zh-CN/copy-trading/lead-details/5075281354358777856)
-2. **Preview copy trading.** Open **Futures Trading → Copy Trading**. Select lead traders, choose an order sizing rule, and review the leverage and stop loss under **Preview Copy Trading Settings**. Guests can preview their settings. Start the strategy from the confirmation dialog after connecting a Binance futures account.
-3. **Place manual orders and review fills.** Open **Futures Trading → Manual Trading** for futures entries or **Spot Buy** for spot market buys. **Execution Status** shows copied positions and pending orders. **P&L** shows verified platform fills, P&L, fees, and exchange account activity.
+1. **Watch lead traders.** Open **Lead Trader Monitor** and select **Binance** or **OKX**. For Binance, enter a futures lead trader's portfolio URL or the numeric ID after `/lead-details/`. For OKX, paste a futures lead trader's profile URL or enter the `uniqueCode` after `/copy-trading/account/`. The OKX monitor reads disclosed perpetual swap positions and up to three months of closing history without account credentials. Quantities are shown in contracts. OKX can delay or withhold fields in the public data. The server retains closed positions in SQLite and replaces current positions after a complete snapshot. [OKX API documentation](https://www.okx.com/docs-v5/en/)
+2. **Preview copy trading.** Open **Futures Trading → Copy Trading**. Select lead traders, choose an order sizing rule, and review the leverage and stop loss under **Preview Copy Trading Settings**. Start the strategy from the confirmation dialog once the configured Binance account has verified futures access.
+3. **Watch market prices.** Open **Market Quotes** and filter the watchlist by **All**, **Crypto**, or **U.S. Stocks**. Both groups show Binance USDⓈ-M perpetual contracts. The workbench saves additions and removals in SQLite across restarts and imports watchlists saved by earlier versions in the browser. Latest trade prices and times update from the Binance WebSocket once per second.
+4. **Place manual orders and review fills.** Open **Futures Trading → Manual Trading** for futures entries. **Execution Status** shows copied positions and pending orders. **P&L** shows verified platform fills, P&L, fees, and exchange account activity.
 
 Open **User Guide** in the sidebar for step-by-step instructions.
 
@@ -25,14 +26,15 @@ If the monitor reports that the server cannot reach Binance, check whether the m
 
 ## Reviewing lead trader P&L
 
-- **Trade History** defaults to the last 24 hours and shows both opening and closing fills. Date and portfolio filters and **Load Older Trades** all read SQLite. Repeated samples are deduplicated, and updates with the same portfolio, symbol, and Binance order ID are merged in the current view. **Reported Closing P&L** sums the `totalPnl` reported on loaded closing fills, grouped by settlement asset.
-- **Closed Positions** reconstructs closed positions from archived trades by portfolio, symbol, and direction. A row appears when the recorded opening and closing quantities balance. Entry and exit prices are weighted by executed quantity. The row sums disclosed closing P&L and shows **Incomplete Disclosure** if any closing fill lacks a P&L value. The public data has no separate fee field.
+- **Open Position Monitor** queries the full local history in SQLite and defaults to positions with an open balance. Filter by status, portfolio, or symbol. Scroll to load earlier pages. Expand a position to see its locally recorded opening and closing fills in chronological order.
+- **Reported Closing P&L** covers the full local archive for the portfolios on the current watchlist. It sums disclosed P&L from closed positions and the closed portions of positions that remain open, grouped by settlement asset. A closing fill must be attributable to a position and settlement asset to enter the total.
+- **Closed Positions** defaults to all tracked portfolios in closing-time order. A row appears when the recorded opening and closing quantities balance for a portfolio, symbol, and direction. You can also select unmatched closing fills in the monitor and archive them manually after confirming the position was fully closed. Manually archived positions show the recorded close price, quantity, and P&L, with the entry price left blank. Prices are weighted by executed quantity. If any closing fill lacks a P&L value, the row shows **Incomplete Disclosure** and any subtotal already disclosed. The public data has no separate fee field.
 
-The server stores guest and account portfolio IDs in SQLite and polls each portfolio for all watchlists that include it. A new or restarted collector looks back up to 24 hours. Collection continues while the server is running, including after you close the browser. Date filters only search the archive. Portfolio notes stay in the browser. To register a custom list saved in an older browser-only version, save it again under **Manage Portfolios**. Times are shown in Beijing time (UTC+8).
+The server stores guest and account portfolio IDs in SQLite and polls each portfolio for all watchlists that include it. A new or restarted collector looks back up to 24 hours. Collection continues while the server is running, including after you close the browser. Portfolio notes stay in the browser. To register a custom list saved in an older browser-only version, save it again under **Manage Portfolios**. Times are shown in Beijing time (UTC+8).
 
 ## Trade email alerts
 
-The Node.js service sends an email for newly observed opening and closing orders in a monitored lead portfolio. This includes position increases and partial closes. The first enablement and each newly monitored portfolio start with a fresh cutoff, so the initial backfill stays quiet. Existing mailboxes start receiving opening alerts for trades after the update. The server remembers sent orders in SQLite and retries failed deliveries. Alerts cover the saved server watchlists and continue with the browser closed.
+The Node.js service sends an email for opening and closing orders in a monitored lead portfolio within five minutes of the Binance trade time. This includes position increases and partial closes. The first enablement and each newly monitored portfolio start with a fresh cutoff. The server records delivery attempts and SMTP acceptance in SQLite per recipient. An alert can be retried once while it is still within the five-minute window. Alerts cover the saved server watchlists and continue with the browser closed.
 
 To enable email alerts, add the following to `.env.local` and restart the service. Use SMTP credentials from your mail provider. The sender defaults to the SMTP username. Set `MONITOR_EMAIL_FROM` if your provider uses a different sender address.
 
@@ -74,21 +76,22 @@ The strategy trades USDT-margined futures using the Binance account's active pos
 
 **When a Position Already Exists** defaults to **Skip**. Select **Auto Add** in that setting to allow a first copy entry against an existing same-direction position when fill records verify that it came entirely from manual workbench orders. In Hedge Mode, this setting checks the side being opened. The strategy calculates stop loss using the copied quantity and its average entry price, and requests a close for that quantity. Binance settles using the combined average entry price. The workbench reads realized P&L and fees from Binance's fill confirmations.
 
-An active strategy keeps running on the Node.js service after you close the browser. After a service restart, reconnect the same live account so the strategy can resume processing new signals, following closures, and executing local stop losses. **Pause New Entries** leaves stop losses and copied exits active for existing positions and continues reconciling submitted orders. To change portfolios or strategy settings, pause first and wait until all copied positions are closed and pending orders are reconciled.
+An active strategy keeps running on the Node.js service after you close the browser. After a restart, the service verifies the configured live account and resumes its existing strategy, including copied exits and local stop losses. **Pause New Entries** leaves stop losses and copied exits active for existing positions and continues reconciling submitted orders. To change portfolios or strategy settings, pause first and wait until all copied positions are closed and pending orders are reconciled.
 
 The **P&L** ledger covers only automated copy trades, manual futures trades, and spot buys placed through the workbench. The SQLite file is `.trade-data/orders.sqlite`. The service reconciles actual fills by account, environment, market, symbol, and order identifier, then totals realized P&L and fees by asset. Spot buy amounts are recorded as cost, and unrealized P&L is shown separately. Existing copy trading history remains available. The order identifiers used to prevent duplicate manual orders in earlier versions contain too little information to reconstruct those fills and costs. Other exchange fills and account positions are fetched from Binance on demand and shown separately. If a current position cannot be matched to workbench fills, its unrealized P&L is marked as pending verification. Check funding fees separately in your Binance transaction history.
 
-## Connecting a Binance account
+## Configuring the local Binance account
 
-1. Click **Connect Account** in the upper-right corner and enter your live Binance **HMAC API Key and API Secret**. For local access, you can use localhost or 127.0.0.1 directly. Use HTTPS when accessing the workbench over a network.
-2. Click **Verify and Connect Account**. The service reads the UID from the signed Spot account endpoint, including when you plan to use only futures trading. It checks futures access separately. Once connected, check the displayed UID and verified markets. Placing orders requires the relevant spot or futures trading permissions.
-3. Reconnect after refreshing the page or when your session expires to access the ledger and strategies. If you replace an API key, Binance must verify that it belongs to the same account for you to access the same records. **Disconnect Account** ends the current session. Active copy trading strategies continue in the background. Click **Pause New Entries** before disconnecting if you want to stop following new entries.
+Set the live Binance HMAC key pair in the project root's `.env` file and restart the service.
 
-The connection dialog first checks whether the backend supports in-memory credentials and UID verification. If it reports an incompatible backend version, restart the Node.js service with the updated code and click **Retry** to display the credential fields.
+```dotenv
+BINANCE_API_KEY=
+BINANCE_API_SECRET=
+```
 
-The workbench supports live trading. Existing testnet rows are archived in their original SQLite scope. Older fixed-token configurations are accepted only if explicitly marked `BINANCE_FUTURES_ENV=live`. If you upgraded from a version that used key-based workspaces, connect once with the original, still-valid live key so the service can verify the UID associated with your historical records.
+Open the workbench directly on `127.0.0.1` or `localhost`. The service keeps the key and secret on the server and verifies the account automatically. It reads the UID from the signed Spot account endpoint, including for futures-only users, and verifies futures access separately. Check the UID and verified markets in the sidebar. Order placement requires trading permissions for that market. Public data is available with the variables left blank.
 
-API keys and secrets entered through the workbench are held only in memory. The browser clears the input fields after a successful connection. The session credential held in page memory lasts up to 12 hours. The service keeps each verified market's credentials in memory after you disconnect, until you replace them or the service process exits. After a service restart, reconnect the Binance accounts whose strategies need to run.
+To rotate a key, update `.env` and restart the service. A replacement key for the same Binance UID retains access to the same strategies, orders, and P&L. If you upgraded from a version with key-based workspaces, use the original, still-valid live key first so the service can verify ownership of those records. Existing testnet rows retain their original SQLite scope.
 
 SQLite persists account UIDs, strategies, orders, and P&L records. Upgrading clears encrypted credentials stored by earlier versions from the current database. Database backups and decrypted files created before upgrading retain their original contents.
 
@@ -97,10 +100,14 @@ SQLite persists account UIDs, strategies, orders, and P&L records. Upgrading cle
 | Feature | Binance API and behavior |
 | --- | --- |
 | Futures market data | `/fapi/v2/ticker/price` returns the latest trade price, and `/fapi/v1/premiumIndex` returns the mark price. The page uses WebSocket updates and fetches HTTP snapshots on first load or when the stream is interrupted. |
-| Futures positions and balances | `/fapi/v3/positionRisk` returns nonzero positions and unrealized P&L. `/fapi/v3/account` returns wallet and available balances. |
+| Futures positions and balances | The private user stream notifies the workbench of account, fill, and funding changes. Signed `v2/account.position` and `v2/account.status` WebSocket requests refresh the snapshot, with HTTP fallback. The public mark-price stream updates unrealized P&L. |
+| Futures realized P&L and funding | `/fapi/v1/userTrades` reconstructs reductions in the current position. `/fapi/v1/income` totals settled funding by asset. Hedge-mode totals apply to the contract from the verified opening time. If the opening is unknown, the table shows the last seven days for the contract. |
 | Futures leverage and orders | `GET /fapi/v1/leverageBracket` returns the account's notional brackets and maximum leverage for the contract. The current position determines the applicable bracket. `/fapi/v1/symbolConfig` returns the configured leverage. The service sets leverage with `POST /fapi/v1/leverage`, then submits the order with `POST /fapi/v1/order`. |
-| Spot market data and balances | `/api/v3/ticker/price` returns a price snapshot, and the page receives the latest price by WebSocket. `/api/v3/account` returns available and locked balances. |
-| Spot buys | `POST /api/v3/order` uses `MARKET BUY` with `quoteOrderQty` to place an order for the entered USDT amount. |
+| Market Quotes | One Binance WebSocket subscribes to the watched contracts' `@aggTrade` streams. The watchlist displays the latest trade price and time once per second. SQLite saves the watchlist. |
+| Paper Futures | Binance WebSockets supply best bid and ask, mark price, and closed candles. HTTP supplies historical candles and fills in missing data. |
+| Spot account and trade records | Signed WebSocket queries read balances, order status, and trade history when available. |
+
+Paper Futures sizes each entry from the configured margin multiplied by leverage. Trading fees use the simulated fill notional, and P&L uses the filled quantity. Earlier rounds display 1× and retain their original amounts. The local workbench lists prior rounds in SQLite across browser workspaces. Each holding and completed trade records or reconstructs the closed candle, channel level, and time that triggered its entry.
 
 For a manual futures entry, the workbench reads the current position mode from Binance. **Market** uses a fixed USDT margin. The available-balance slider fills in that amount. **Limit** accepts a limit price and a size in fixed USDT margin, a percentage of total futures equity, or contract quantity. Limit orders stay open until filled or canceled (GTC). Click **Preview Long Entry** or **Preview Short Entry** to check the account, price, and quantity before confirming. In One-Way Mode, a fill on the opposite side first reduces the existing net position. Any excess opens a position on the opposite side.
 
@@ -108,7 +115,7 @@ To close a position manually, go to **Futures Account → Current Positions** an
 
 Open **Futures Orders → P&L Calculator** to estimate futures P&L and return using the direction, entry price, target exit price, margin, and leverage. The estimate assumes a full exit at the target and excludes trading fees, funding, and liquidation. **Futures Account** displays Binance's mark-price-based unrealized P&L for actual positions.
 
-Each confirmation uses a unique client order ID, which the service records in SQLite before forwarding the order. For position closes, the workbench automatically checks the original order when the result is pending and refreshes the positions when confirmed. For futures entries and spot buys, select **Look Up Original Order** if the request times out. The Binance response shows the status, filled quantity, and average fill price.
+Each confirmation uses a unique client order ID, which the service records in SQLite before forwarding the order. For position closes, the workbench automatically checks the original order when the result is pending and refreshes the positions when confirmed. For futures entries, select **Look Up Original Order** if the request times out. The Binance response shows the status, filled quantity, and average fill price.
 
 ## Build, deployment, and maintenance
 
@@ -120,6 +127,6 @@ npm start
 
 `src/components/` contains the interfaces for lookups, positions, market data, and order placement. `server/portfolio-monitor.js` collects public fills, and `src/usePortfolioHistory.ts` reads monitor status and paginates archived fills. `src/futures.ts` is the browser-side trading API client. `worker/futures.js` and `worker/spot.js` handle their respective markets, and `worker/trading.js` handles identity, request signing, and duplicate order prevention.
 
-Run `npm start` from the project root to serve the app at `http://127.0.0.1:3000` by default. Use `HOST` and `PORT` to change the bind address and port. For shared access over a network, put the service behind an HTTPS reverse proxy. Store `.trade-data/` on persistent storage so strategies, order reconciliation records, and the P&L ledger survive restarts. The production server and the Vite development server share `server/api.js`.
+Run `npm start` from the project root to serve the app at `http://127.0.0.1:3000` by default. Use `HOST` and `PORT` to change the bind address and port. The environment-configured account requires direct, same-origin access from the local machine. The launchers load `.env` and `.env.local`, with process variables taking precedence over file values. Store `.trade-data/` on persistent storage so strategies, order reconciliation records, and the P&L ledger survive restarts. Both servers share `server/api.js`.
 
 Binance references are available for [USDⓈ-M Futures](https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info), [Spot trading endpoints](https://developers.binance.com/docs/binance-spot-api-docs/rest-api/trading-endpoints), and [copy trading portfolio metrics](https://www.binance.com/en/support/faq/detail/54aa6d3b43bc4f6eb4a3a6e3aea40acd).

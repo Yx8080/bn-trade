@@ -1,7 +1,23 @@
+# Dependencies and generated output
 node_modules/
-.trade-data/
 dist/
+/coverage/
+*.tsbuildinfo
+
+# Local runtime files
+.trade-data/
 .playwright-mcp/
+*.log
+
+# Local editor and system files
+/.idea/inspectionProfiles/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local credentials
 .env
 .env.*
 !.env.example
+*.vault-key
+*.vault-key.*

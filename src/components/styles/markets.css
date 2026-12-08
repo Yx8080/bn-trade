@@ -55,7 +55,7 @@ html:has(.futures-workspace) { scrollbar-gutter: stable; }
   border-radius: 0;
 }
 .order-tabs button[aria-pressed='true'] { border-bottom-color: var(--green); box-shadow: none; }
-.futures-workspace + .account-card .table-scroll { max-height: 27rem; }
+.futures-workspace + .account-card .table-scroll:not(.position-table) { max-height: 27rem; }
 @media (max-width: 820px) {
   .futures-actions { --order-gutter: 15px; }
 }
@@ -73,6 +73,94 @@ html:has(.futures-workspace) { scrollbar-gutter: stable; }
 }
 .symbol-search .field {
   flex: 1;
+}
+.symbol-combobox {
+  position: relative;
+}
+.symbol-search .symbol-combobox input {
+  padding-inline-end: 36px;
+}
+.symbol-history-toggle {
+  position: absolute;
+  inset: 1px 1px 1px auto;
+  display: grid;
+  width: 34px;
+  place-items: center;
+  border: 0;
+  border-radius: 0 5px 5px 0;
+  background: transparent;
+  color: var(--muted);
+}
+.symbol-history-toggle:hover {
+  color: var(--green);
+}
+.symbol-history-toggle svg {
+  width: 14px;
+  height: 14px;
+}
+.symbol-history-toggle[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.symbol-history {
+  position: absolute;
+  z-index: 2;
+  inset: calc(100% + 5px) 0 auto;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fff;
+  box-shadow: 0 6px 18px #172e2e18;
+}
+.symbol-history-heading,
+.symbol-history-empty,
+.symbol-history-options li {
+  padding: 8px;
+}
+.symbol-history-heading,
+.symbol-history-empty {
+  color: var(--muted);
+  font-weight: 500;
+}
+.symbol-history-heading,
+.symbol-history-options li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.symbol-history-heading {
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+}
+.symbol-history-options {
+  max-height: min(15rem, 50dvh);
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.symbol-history-options li {
+  border-radius: 4px;
+  color: var(--ink);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+}
+.symbol-history-options li:hover,
+.symbol-history-options li[aria-selected='true'] {
+  background: #f0f7eb;
+  color: var(--green);
+}
+.symbol-history-options li span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.symbol-history-options li strong {
+  font-variant-numeric: tabular-nums;
+  font-weight: 650;
+  white-space: nowrap;
 }
 .symbol-picks {
   display: flex;

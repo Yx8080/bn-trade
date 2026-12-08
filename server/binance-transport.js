@@ -22,7 +22,7 @@ async function windowsProxyFor(origin) {
     })
     return stdout.trim()
   } catch {
-    console.warn('无法读取 Windows 系统代理，将尝试直连币安。可通过 HTTPS_PROXY 指定服务端代理。')
+    console.warn('无法读取 Windows 系统代理，将尝试直连交易所。可通过 HTTPS_PROXY 指定服务端代理。')
     return ''
   }
 }

@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS copy_strategies (
   next_check INTEGER NOT NULL DEFAULT 0,
   lease_owner TEXT,
   lease_until INTEGER NOT NULL DEFAULT 0,
+  signal_wake_queued INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (environment, user_id)
 );
 
@@ -86,6 +87,8 @@ CREATE TABLE IF NOT EXISTS copy_signals (
   symbol TEXT NOT NULL,
   direction TEXT NOT NULL,
   kind TEXT NOT NULL,
+  published_at INTEGER,
+  lead_price TEXT,
   PRIMARY KEY (portfolio_id, id)
 );
 CREATE INDEX IF NOT EXISTS copy_signals_by_portfolio_time ON copy_signals (portfolio_id, time);
@@ -103,13 +106,39 @@ CREATE TABLE IF NOT EXISTS portfolio_monitor_status (
   payload TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS okx_lead_monitor_lease (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  owner TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  next_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS okx_lead_monitor_status (
+  portfolio_id TEXT PRIMARY KEY,
+  payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS okx_lead_positions (
+  portfolio_id TEXT NOT NULL, kind TEXT NOT NULL, position_id TEXT NOT NULL,
+  event_at INTEGER, observed_at INTEGER NOT NULL, payload TEXT NOT NULL,
+  PRIMARY KEY (portfolio_id, kind, position_id)
+);
+CREATE INDEX IF NOT EXISTS okx_lead_positions_by_time
+  ON okx_lead_positions (portfolio_id, kind, coalesce(event_at, observed_at) DESC, position_id DESC);
+
 CREATE TABLE IF NOT EXISTS observed_trades (
   revision INTEGER PRIMARY KEY, portfolio_id TEXT NOT NULL, trade_key TEXT NOT NULL,
-  updated_at INTEGER NOT NULL, payload TEXT NOT NULL, superseded_at_revision INTEGER
+  updated_at INTEGER NOT NULL, payload TEXT NOT NULL, superseded_at_revision INTEGER, observed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS observed_trades_current ON observed_trades(portfolio_id, trade_key)
   WHERE superseded_at_revision IS NULL;
 CREATE INDEX IF NOT EXISTS observed_trades_page ON observed_trades(portfolio_id, updated_at DESC, revision DESC);
+
+CREATE TABLE IF NOT EXISTS observed_position_trades (
+  portfolio_id TEXT NOT NULL, trade_key TEXT NOT NULL, position_id TEXT NOT NULL,
+  PRIMARY KEY (portfolio_id, trade_key)
+);
+CREATE INDEX IF NOT EXISTS observed_position_trades_by_position ON observed_position_trades(portfolio_id, position_id);
 
 CREATE TABLE IF NOT EXISTS monitor_mail_sources (
   mailbox TEXT NOT NULL,
@@ -129,4 +158,25 @@ CREATE TABLE IF NOT EXISTS monitor_mail_deliveries (
   attempts INTEGER NOT NULL,
   sent_at INTEGER,
   PRIMARY KEY (mailbox, portfolio_id, trade_key)
+);
+
+CREATE TABLE IF NOT EXISTS funding_anomaly_rules (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS funding_anomaly_events (
+  id INTEGER PRIMARY KEY,
+  symbol TEXT NOT NULL,
+  next_funding_time INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  UNIQUE (symbol, next_funding_time, kind)
+);
+
+CREATE TABLE IF NOT EXISTS market_watchlist (
+  id INTEGER PRIMARY KEY,
+  symbol TEXT NOT NULL UNIQUE,
+  category TEXT CHECK (category IN ('crypto', 'stock', 'other')),
+  followed INTEGER NOT NULL CHECK (followed IN (0, 1))
 );
