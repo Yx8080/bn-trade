@@ -11,18 +11,22 @@ export function createFundingAnomalyApi(getStore) {
   let queued = false
   let lastWarning = 0
   let closed = false
-  const detector = createFundingAnomalyDetector(event => {
+  function record(event) {
     if (getStore().record(event) && subscribers.size && !queued) {
       queued = true
       queueMicrotask(() => { queued = false; broadcast() })
     }
-  })
+  }
+  const detectors = new Map(['binance', 'okx', 'hyperliquid'].map(platform => [
+    platform, createFundingAnomalyDetector(event => record({ ...event, platform }), platform),
+  ]))
+  const detector = detectors.get('binance')
 
   function updateRules(store) {
     const next = fundingRules(store.rules()) ?? defaultFundingRules
     if (Object.keys(next).every(key => next[key] === rules[key])) return
     rules = next
-    detector.configure(rules)
+    for (const monitor of detectors.values()) monitor.configure(rules)
   }
 
   function snapshot(store = getStore()) {
@@ -89,6 +93,17 @@ export function createFundingAnomalyApi(getStore) {
 
   return {
     handle, stream,
+    observeMarkets(platform, quotes, now) {
+      try {
+        updateRules(getStore())
+        const monitor = detectors.get(platform)
+        const intervals = new Map()
+        for (const [symbol, row] of quotes) intervals.set(symbol, row.intervalHours)
+        monitor.observeIntervals(intervals, new Set(quotes.keys()), quotes, now)
+        for (const quote of quotes.values()) monitor.observeQuote(quote, quote.intervalHours, now)
+      } catch (error) { warn(error) }
+    },
+    resetHistory(platform) { detectors.get(platform).resetHistory() },
     observeIntervals(intervals, markets, quotes, now) {
       try {
         updateRules(getStore())

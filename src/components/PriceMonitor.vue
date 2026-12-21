@@ -2,8 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef, useId, watch } from 'vue'
 import { Close, Plus } from '@element-plus/icons-vue'
 import { createTradePriceStream, type LatestTrade, type PriceStreamState } from '../price-stream'
-import { fetchPriceMarkets, formatMarketPrice, formatTradeTime, isPriceSymbol, requestPriceWatchlist,
-  TradeRequestError, type PriceMarket, type PriceWatchEntry, type PriceWatchlistChange } from '../trades'
+import { fetchPriceMarkets, formatMarketPrice, formatTradeTime, isPriceSymbol, normalizePriceQuery, requestPriceWatchlist,
+  suggestPriceSymbols, TradeRequestError, type PriceMarket, type PriceWatchEntry, type PriceWatchlistChange } from '../trades'
 
 const legacyStorageKey = 'bn-trade:price-watchlist:v1'
 const filters = { all: '全部', crypto: '加密', stock: '美股' } as const
@@ -32,17 +32,8 @@ const saving = ref(false)
 const state = ref<PriceStreamState>('idle')
 const symbols = computed(() => new Set(watchlist.value?.map(entry => entry.symbol)))
 const activeSymbols = computed(() => [...symbols.value].filter(symbol => !catalog.value || catalog.value.has(symbol)))
-const query = computed(() => {
-  const value = input.value.trim().toUpperCase()
-  return value === '英特尔' || value === '因特尔' ? 'INTC' : value
-})
-const suggestions = computed(() => {
-  const search = query.value
-  if (!search || !catalog.value) return []
-  return [...catalog.value.values()].filter(market => market.symbol.includes(search) && !symbols.value.has(market.symbol))
-    .sort((left, right) => Number(right.symbol.startsWith(search)) - Number(left.symbol.startsWith(search))
-      || left.symbol.localeCompare(right.symbol)).slice(0, 12)
-})
+const query = computed(() => normalizePriceQuery(input.value))
+const suggestions = computed(() => catalog.value ? suggestPriceSymbols(catalog.value.keys(), query.value, symbols.value) : [])
 const rows = computed(() => (watchlist.value ?? []).map(({ symbol, category }) => {
   const market = catalog.value?.get(symbol)
   const latest = prices.value.get(symbol)
@@ -165,7 +156,7 @@ onUnmounted(() => {
             @input="issue = ''" />
         </label>
         <datalist :id="suggestionsId">
-          <option v-for="market in suggestions" :key="market.symbol" :value="market.symbol" />
+          <option v-for="symbol in suggestions" :key="symbol" :value="symbol" />
         </datalist>
         <button class="btn primary" type="submit" :disabled="!input.trim() || !catalog || !watchlist || saving">
           <Plus aria-hidden="true" /> {{ saving ? '保存中…' : '添加关注' }}

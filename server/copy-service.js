@@ -95,7 +95,8 @@ function restoreState(state) {
 }
 
 export function createCopyService(env, exchangeFor = createCopyExchange) {
-  const startedAt = Date.now()
+  const exchangeNow = env.clocks?.binance.now ?? Date.now
+  const startedAt = exchangeNow()
   const running = new Map()
   let settlement
   let nextSettlementAt = 0
@@ -133,8 +134,8 @@ export function createCopyService(env, exchangeFor = createCopyExchange) {
       }
       state.openedAfter = Math.max(state.openedAfter ?? state.since, startedAt, user.futuresConnectedAt ?? 0)
       const exchange = exchangeFor(env, user, environment)
-      await runCopyTick(state, exchange, save, Date.now(), exchange.signals ?? env.orderStore.copySignals.read)
-      delay = Math.max(interval, (state.retryAt ?? 0) - Date.now())
+      await runCopyTick(state, exchange, save, exchangeNow(), exchange.signals ?? env.orderStore.copySignals.read)
+      delay = Math.max(interval, (state.retryAt ?? 0) - exchangeNow())
     } finally {
       clearInterval(heartbeat)
       db.release(environment, id, owner, Date.now() + delay)
@@ -254,9 +255,9 @@ export function createCopyService(env, exchangeFor = createCopyExchange) {
             throw new ApiError(409, 'COPY_IN_USE', '请先暂停新开仓，待已跟仓位和待核实订单处理完毕后再更改策略。')
           const exchange = exchangeFor(env, user, environment)
           await exchange.positions()
-          if (!state.positions.length && !state.pending) state = { ...emptyState(), events: state.events, since: Date.now() }
+          if (!state.positions.length && !state.pending) state = { ...emptyState(), events: state.events, since: exchangeNow() }
           state.config = config
-          state.openedAfter = Date.now()
+          state.openedAfter = exchangeNow()
           state.keyIdentity = keyIdentity(user)
           state.enabled = true
           state.error = ''

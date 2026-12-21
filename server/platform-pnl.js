@@ -5,6 +5,17 @@ import { ApiError, apiErrorResponse, binanceRequest, getTradingEnvironment, getT
   isPositiveDecimal, jsonResponse } from '../worker/trading.js'
 
 const near = (a, b, tolerance = 1e-9) => Math.abs(a - b) <= Math.max(Math.abs(a), Math.abs(b)) * tolerance
+const dayMs = 86_400_000
+const shanghaiOffset = 8 * 3_600_000
+const reviewDays = new Map([['7d', 7], ['30d', 30], ['all', 0]])
+
+function reviewWindow(range) {
+  const days = reviewDays.get(range)
+  if (days === undefined) throw new ApiError(400, 'INVALID_PNL_RANGE', '盈亏统计范围无效。')
+  const through = Date.now()
+  const localMidnight = through - ((through + shanghaiOffset) % dayMs)
+  return { range, from: days ? localMidnight - (days - 1) * dayMs : null, through }
+}
 
 // Reconstruct each platform position's weighted entry from actually settled fills.
 // A reduction keeps the entry basis, and a reversal opens a new basis at the fill price.
@@ -30,10 +41,14 @@ export function manualPositionBasis(fills) {
   return [...positions.values()]
 }
 
+async function readFuturesPositions(env, user) {
+  const risk = await binanceRequest(env, futuresBase, '/fapi/v3/positionRisk', { credentials: user })
+  return futuresPositions(risk)
+}
+
 async function valueFutures(env, user, fills, positions, copySymbols) {
   if (!positions.length) return
-  const risk = await binanceRequest(env, futuresBase, '/fapi/v3/positionRisk', { credentials: user })
-  const live = futuresPositions(risk)
+  const live = await readFuturesPositions(env, user)
   const ownTrades = new Set(fills.map(f => f.symbol + '/' + f.tradeId))
   for (const p of positions) {
     if (copySymbols.has(p.symbol)) continue
@@ -71,6 +86,19 @@ async function valueSpot(env, user, rows) {
   }
 }
 
+async function accountFuturesValuation(env, user) {
+  if (!user.apiKey || !user.apiSecret) return { state: 'unconfigured', rows: [], asOf: null }
+  try {
+    const rows = await readFuturesPositions(env, user)
+    return { state: 'ready', rows, asOf: Date.now() }
+  } catch {
+    return { state: 'unavailable', rows: [], asOf: null }
+  }
+}
+
+const spotValuationRows = inventory => inventory.map(({ symbol, quantity, cost, firstBuyTime }) =>
+  ({ symbol, quantity, cost, firstBuyTime, value: null, unrealized: null }))
+
 export async function platformPnl(request, env) {
   try {
     if (request.method !== 'GET') return jsonResponse({ message: '请求方法无效。' }, 405, { Allow: 'GET' })
@@ -82,9 +110,22 @@ export async function platformPnl(request, env) {
       throw new ApiError(400, 'INVALID_PAGE', '页码无效。')
     const keys = { spot: ledgerIdentity(user.id, user.spotApiKey), futures: ledgerIdentity(user.id, user.apiKey) }
     const db = env.orderStore
-    const { spot: inventory, ...ledger } = db.platform.report(environment, user.id, page, keys)
-    if (url.pathname === '/api/platform/pnl') return jsonResponse(ledger)
-    const spot = inventory.map(({ symbol, quantity, cost, firstBuyTime }) => ({ symbol, quantity, cost, firstBuyTime, value: null, unrealized: null }))
+    const isPnl = url.pathname === '/api/platform/pnl'
+    if (!isPnl && url.searchParams.get('view') === 'account') {
+      const spot = spotValuationRows(db.platform.spotInventory(environment, user.id, keys))
+      const [accountPositions, spotCheck] = await Promise.all([
+        accountFuturesValuation(env, user),
+        valueSpot(env, user, spot).then(() => true, () => false),
+      ])
+      const valuationError = !spotCheck ? '历史现货估值暂时无法核对。'
+        : spot.some(row => row.unrealized == null) ? '部分历史现货买入无法与当前余额单独匹配。' : ''
+      return jsonResponse({ spot, accountPositions, valuationTime: Date.now(), valuationError })
+    }
+    const range = isPnl ? url.searchParams.get('range') : null
+    const review = range === null ? undefined : reviewWindow(range)
+    const { spot: inventory, ...ledger } = db.platform.report(environment, user.id, page, keys, review)
+    if (isPnl) return jsonResponse(ledger)
+    const spot = spotValuationRows(inventory)
     const fills = db.platform.futuresFills(environment, user.id, keys)
     const manualPositions = manualPositionBasis(fills)
     const strategy = db.copy.read(environment, user.id)?.state

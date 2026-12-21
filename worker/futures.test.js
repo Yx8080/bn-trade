@@ -235,6 +235,28 @@ test('signed limit orders retain exact decimals and 64-bit IDs, including concur
   assert.deepEqual(upstream.mock.calls.map(call => call.arguments[0].pathname), ['/fapi/v1/leverage', '/fapi/v1/order'])
 })
 
+test('post-only opening sends GTX and never falls back to a market order when Binance rejects the price', async t => {
+  const db = createLocalOrderDb(':memory:')
+  t.after(() => db.close())
+  const requests = []
+  const env = { ...config, orderStore: db, fetchBinance: (url, init) => {
+    assert.equal(url.pathname, '/fapi/v1/order')
+    assert.equal(init.method, 'POST')
+    const params = verifySignature(url, init, users[0])
+    requests.push(Object.fromEntries(params))
+    return Response.json({ code: -5022, msg: 'The Post Only order will be rejected.' }, { status: 400 })
+  } }
+  const ticket = { ...order, postOnly: true }
+  const rejected = await send('orders', users[0], ticket, env)
+  assert.equal(rejected.status, 409)
+  assert.equal((await rejected.json()).code, '-5022')
+  const invalid = await send('orders', users[0], { ...ticket, type: 'MARKET', price: undefined }, env)
+  assert.equal((await invalid.json()).code, 'INVALID_POST_ONLY')
+  assert.deepEqual(requests.map(({ type, price, timeInForce }) => [type, price, timeInForce]), [['LIMIT', ticket.price, 'GTX']])
+  assert.equal(db.platform.latest({ environment: 'live', userId: users[0].id, market: 'futures',
+    clientOrderId: ticket.clientOrderId }).status, 'REJECTED')
+})
+
 test('looks up the leverage bracket for the account’s absolute hedge exposure on just the selected symbol', async t => {
   let gross = 600
   let positionAvailable = true
@@ -392,14 +414,18 @@ function closeFixture(t) {
   t.after(() => db.close())
   const input = { environment: 'live', symbol: 'BTCUSDC', positionSide: 'BOTH', direction: 'LONG',
     expectedQuantity: '0.01200000', expectedUpdateTime: 731, quantity: '0.006', clientOrderId: 'position-close' }
-  const market = { symbol: input.symbol, quoteAsset: 'USDC', baseAsset: 'BTC', status: 'TRADING', orderTypes: ['MARKET'],
+  const market = { symbol: input.symbol, quoteAsset: 'USDC', baseAsset: 'BTC', status: 'TRADING', orderTypes: ['MARKET', 'LIMIT'],
     filters: [{ filterType: 'LOT_SIZE', minQty: '0.001', maxQty: '100', stepSize: '0.001' },
       { filterType: 'MARKET_LOT_SIZE', minQty: '0.003', maxQty: '2', stepSize: '0.003' }] }
   const row = { symbol: input.symbol, positionSide: 'BOTH', positionAmt: '0.012', updateTime: input.expectedUpdateTime }
-  const fixture = { risk: [row], orders: [], row, input, db }
+  const fixture = { risk: [row], orders: [], cancels: [], row, input, db }
   fixture.env = { ...config, orderStore: db, fetchBinance: async (url, init) => {
     assert.equal(url.origin, 'https://fapi.binance.com')
     if (url.pathname === '/fapi/v1/exchangeInfo') return Response.json({ symbols: [market] })
+    if (url.pathname === '/fapi/v1/ticker/bookTicker') {
+      assert.equal(url.searchParams.get('symbol'), input.symbol)
+      return Response.json({ symbol: input.symbol, bidPrice: '49999.9', askPrice: '50000.0' })
+    }
     const params = verifySignature(url, init, users[0])
     assert.equal(params.get('symbol'), input.symbol)
     if (url.pathname === '/fapi/v3/positionRisk') {
@@ -409,10 +435,14 @@ function closeFixture(t) {
     }
     assert.equal(url.pathname, '/fapi/v1/order')
     if (init.method === 'POST') fixture.orders.push(Object.fromEntries(params))
+    if (init.method === 'DELETE') fixture.cancels.push(Object.fromEntries(params))
     if (init.method === 'POST' && fixture.orderError) return fixture.orderError
     const placed = fixture.orders.at(-1)
-    return Response.json({ symbol: input.symbol, clientOrderId: placed.newClientOrderId, orderId: 70 + fixture.orders.length, status: 'FILLED',
-      side: placed.side, positionSide: placed.positionSide, type: 'MARKET', executedQty: placed.quantity, avgPrice: '50000', time: Date.now() })
+    const resting = placed.type === 'LIMIT'
+    const status = resting ? (init.method === 'DELETE' ? 'CANCELED' : 'NEW') : 'FILLED'
+    return Response.json({ symbol: input.symbol, clientOrderId: placed.newClientOrderId, orderId: 70 + fixture.orders.length, status,
+      side: placed.side, positionSide: placed.positionSide, type: placed.type,
+      executedQty: resting ? '0' : placed.quantity, avgPrice: resting ? '0' : '50000', time: Date.now() })
   } }
   return fixture
 }
@@ -442,6 +472,36 @@ test('row closes use exact market lots and can target either leg or the one-way 
     assert.equal(placed.leverage, undefined)
   }
   assert.equal(fixture.orders.length, 4)
+})
+
+test('post-only close uses limit lots, keeps close-side protection and cancels the original exchange order', async t => {
+  const { env, row, input, orders, cancels, risk } = closeFixture(t)
+  const rules = await send('close-position?symbol=BTCUSDC&makerSide=SELL', users[0], undefined, env)
+  assert.deepEqual(await rules.json(), { symbol: input.symbol, environment: 'live', baseAsset: 'BTC',
+    stepSize: '0.001', minQty: '0.001', maxQty: '100', price: '50000.0' })
+  const ticket = { ...input, quantity: '0.002', postOnly: true, price: '50000.0' }
+  const response = await send('close-position', users[0], ticket, env)
+  assert.equal(response.status, 201)
+  assert.equal((await response.json()).status, 'NEW')
+  const { type, timeInForce, side, reduceOnly, price } = orders[0]
+  assert.deepEqual({ type, timeInForce, side, reduceOnly, price },
+    { type: 'LIMIT', timeInForce: 'GTX', side: 'SELL', reduceOnly: 'true', price: ticket.price })
+  const cancel = { environment: input.environment, symbol: input.symbol, clientOrderId: input.clientOrderId }
+  assert.equal((await send('cancel-order', users[1], cancel, env)).status, 409)
+  const canceled = await send('cancel-order', users[0], cancel, env)
+  assert.equal((await canceled.json()).status, 'CANCELED')
+  assert.equal(cancels.length, 1)
+  assert.equal(cancels[0].orderId, '71')
+  assert.equal(env.orderStore.platform.latest({ environment: 'live', userId: users[0].id, market: 'futures',
+    clientOrderId: ticket.clientOrderId }).status, 'CANCELED')
+  risk[0] = { ...row, positionSide: 'SHORT', positionAmt: '-0.012' }
+  const hedge = await send('close-position', users[0], { ...ticket, clientOrderId: 'hedge-close', direction: 'SHORT',
+    positionSide: 'SHORT', price: '49999.9' }, env)
+  assert.equal(hedge.status, 201)
+  assert.equal(orders[1].side, 'BUY')
+  assert.equal(orders[1].positionSide, 'SHORT')
+  assert.equal(orders[1].timeInForce, 'GTX')
+  assert.equal(orders[1].reduceOnly, undefined)
 })
 
 test('row closes reject changed position snapshots, quantities off the market lot and ambiguous positions before submission', async t => {

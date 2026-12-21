@@ -45,8 +45,9 @@ export function createAccountUpdates(env, wsApi) {
     let attempts = 0
     let stopped = false
 
-    function publish(update) {
-      for (const listener of listeners) listener({ state, update })
+    function publish(update, timing) {
+      // Keep balances and position details out of both the observer and SSE.
+      for (const listener of listeners) listener({ state, update }, timing)
     }
 
     function disconnect() {
@@ -94,13 +95,18 @@ export function createAccountUpdates(env, wsApi) {
         candidate.onopen = opened
         candidate.onclose = candidate.onerror = reconnect
         candidate.onmessage = event => {
+          const receivedAt = Date.now()
           if (typeof event.data !== 'string' || event.data.length > 1_000_000) return
           let body
           try { body = JSON.parse(event.data) } catch { return }
           const data = body?.data ?? body
           if (data?.e === 'listenKeyExpired') { reconnect(); return }
           if (!Number.isSafeInteger(data?.E) || data.E <= 0) return
-          if (data.e === 'ACCOUNT_UPDATE') publish(data.a?.m === 'FUNDING_FEE' ? 'funding' : 'account')
+          if (data.e === 'ACCOUNT_UPDATE' && data.a?.m === 'FUNDING_FEE') {
+            const positions = data.a.P
+            const symbol = data.a.S || (Array.isArray(positions) && positions.length === 1 ? positions[0]?.s : null)
+            publish('funding', { symbol, transactionAt: data.T, eventAt: data.E, receivedAt })
+          } else if (data.e === 'ACCOUNT_UPDATE') publish('account')
           else if (data.e === 'ORDER_TRADE_UPDATE' || data.e === 'ACCOUNT_CONFIG_UPDATE') publish('account')
         }
         if (candidate.readyState === 1) opened()
@@ -174,5 +180,13 @@ export function createAccountUpdates(env, wsApi) {
     } catch (error) { return apiErrorResponse(error) }
   }
 
-  return { handle, close() { closed = true; for (const stop of subscribers) stop() } }
+  function subscribe(user, listener) {
+    if (closed) throw new ApiError(503, 'ACCOUNT_STREAM_CLOSED', '账户推送已关闭。')
+    const unsubscribe = channelFor(user).subscribe(listener)
+    const stop = () => { if (subscribers.delete(stop)) unsubscribe() }
+    subscribers.add(stop)
+    return stop
+  }
+
+  return { handle, subscribe, close() { closed = true; for (const stop of subscribers) stop() } }
 }

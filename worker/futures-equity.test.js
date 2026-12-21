@@ -51,6 +51,37 @@ test('manual sizing computes margin from fresh equity and rounds the confirmed q
   }
 })
 
+test('post-only sizing uses the same-side Binance quote and rounds down at that exact limit price', async () => {
+  const preview = (side, bidPrice = '99.9') => {
+    const query = new URLSearchParams({ environment: 'live', symbol: 'ETHUSDT', type: 'LIMIT', postOnly: 'true',
+      mode: 'margin', leverage: '10', amount: '1.24', side, positionSide: 'BOTH' })
+    return read('order-size?' + query, url => {
+      if (url.pathname === '/fapi/v1/ticker/bookTicker') {
+        assert.equal(url.searchParams.get('symbol'), 'ETHUSDT')
+        return Response.json({ symbol: 'ETHUSDT', bidPrice, askPrice: '100.1' })
+      }
+      if (url.pathname === '/fapi/v2/account') {
+        return Response.json({ positions: [], assets: [{ asset: 'USDT', availableBalance: '2' }] })
+      }
+      assert.equal(url.pathname, '/fapi/v1/exchangeInfo')
+      return Response.json({ symbols: [{ symbol: 'ETHUSDT', status: 'TRADING', quoteAsset: 'USDT', orderTypes: ['MARKET', 'LIMIT'],
+        filters: [{ filterType: 'LOT_SIZE', stepSize: '0.001', minQty: '0.001', maxQty: '100' },
+          { filterType: 'MARKET_LOT_SIZE', stepSize: '0.01', minQty: '0.01', maxQty: '50' },
+          { filterType: 'MIN_NOTIONAL', notional: '5' }] }] })
+    })
+  }
+  for (const [side, price, quantity] of [['BUY', '99.9', '0.124'], ['SELL', '100.1', '0.123']]) {
+    const response = await preview(side)
+    const size = await response.json()
+    assert.equal(response.status, 200)
+    assert.equal(size.price, price)
+    assert.equal(size.quantity, quantity)
+  }
+  const invalidBook = await preview('BUY', '100.1')
+  assert.equal(invalidBook.status, 502)
+  assert.equal((await invalidBook.json()).code, 'MAKER_PRICE_UNAVAILABLE')
+})
+
 test('manual sizing checks USDT available to open and excludes the matching one-way closing portion', async () => {
   async function preview(amount, available, side, positionSide = 'BOTH') {
     const query = new URLSearchParams({ environment: 'live', symbol: 'ETHUSDT', type: 'LIMIT', price: '100',

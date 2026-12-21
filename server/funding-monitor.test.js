@@ -79,6 +79,10 @@ test('one Binance WebSocket merges market batches and pushes rates and prices to
     { symbol: 'STOCKUSDT', rate: 0.0015, markPrice: '42.07', intervalHours: 8, nextFundingTime },
   ])
   assert.deepEqual(anomalySamples, [['HOURUSDT', -0.0035, 1], ['STOCKUSDT', 0.0015, 8]])
+  assert.deepEqual(monitor.binanceCandidates(nextFundingTime, Date.now()).map(q => q.symbol), ['HOURUSDT', 'STOCKUSDT'])
+  assert.deepEqual(monitor.binanceCandidates(nextFundingTime + 3600000, Date.now()), [])
+  assert.deepEqual(monitor.binanceCandidates(nextFundingTime, start + 999), [])
+  assert.deepEqual(monitor.binanceCandidates(nextFundingTime, start + 5001), [])
 
   intervalHours = 4
   t.mock.timers.tick(3800)
@@ -91,6 +95,58 @@ test('one Binance WebSocket merges market batches and pushes rates and prices to
   await Promise.all(readers.map(reader => reader.cancel()))
   await monitor.close()
   assert.equal(socket.readyState, 3)
+})
+
+test('announced deadlines survive the public stream rolling forward while settlement messages are in flight', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: nextFundingTime - 2_000 })
+  const socket = exchangeSocket()
+  const monitor = createFundingMonitor({ openMarkStream: () => socket, fetchBinance(url) {
+    if (url.pathname === '/fapi/v1/exchangeInfo') return Response.json({ symbols: [contract('BTCUSDT'), contract('ETHUSDT')] })
+    if (url.pathname === '/fapi/v1/fundingInfo') return Response.json([])
+    return Response.json([restMark('ETHUSDT', '0.001')])
+  } })
+  t.after(() => monitor.close())
+  await readSnapshot(monitor)
+  socket.sendBatch(tick('BTCUSDT', '0.002', '100'))
+  assert.equal(monitor.settlementTime('ETHUSDT', nextFundingTime + 50), nextFundingTime)
+  t.mock.timers.tick(2_100)
+  const rolled = { ...tick('BTCUSDT', '0.004', '120'), T: nextFundingTime + 3_600_000 }
+  socket.sendBatch(rolled, { ...rolled, s: 'ETHUSDT' })
+  socket.sendBatch(rolled)
+  assert.equal(monitor.settlementTime('BTCUSDT', nextFundingTime + 250), nextFundingTime)
+  assert.equal(monitor.settlementTime('BTCUSDT', nextFundingTime + 60_000), null)
+  assert.equal(monitor.settlementTime('BTCUSDT', nextFundingTime - 60_000), null)
+  assert.equal(monitor.settlementTime('UNKNOWN', nextFundingTime), null)
+})
+
+test('a revised deadline and stale batch do not override the current schedule after reconnect', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: nextFundingTime - 3_000 })
+  const sockets = []
+  const monitor = createFundingMonitor({ openMarkStream() {
+    const socket = exchangeSocket()
+    sockets.push(socket)
+    return socket
+  }, fetchBinance(url) {
+    if (url.pathname === '/fapi/v1/exchangeInfo') return Response.json({ symbols: [contract('BTCUSDT'), contract('ETHUSDT')] })
+    if (url.pathname === '/fapi/v1/fundingInfo') return Response.json([])
+    return Response.json([restMark('ETHUSDT', '0.001')])
+  } })
+  t.after(() => monitor.close())
+  await readSnapshot(monitor)
+  const old = tick('BTCUSDT', '0.002', '100')
+  sockets[0].sendBatch(old, tick('ETHUSDT', '0.001', '100'))
+  t.mock.timers.tick(1000)
+  const revised = { ...old, E: Date.now(), T: nextFundingTime + 3_600_000 }
+  sockets[0].sendBatch(revised)
+  sockets[0].sendBatch(old)
+  t.mock.timers.tick(2000)
+  sockets[0].sendBatch({ ...revised, E: Date.now() })
+  sockets[0].close()
+  t.mock.timers.tick(1500)
+  await setImmediate()
+  sockets[1].sendBatch({ ...revised, s: 'ETHUSDT', E: Date.now() })
+  assert.equal(monitor.settlementTime('BTCUSDT', nextFundingTime + 2000), null)
+  assert.equal(monitor.settlementTime('ETHUSDT', nextFundingTime + 2000), nextFundingTime)
 })
 
 test('the funding stream reconnects and keeps the latest price available through the REST fallback', async t => {

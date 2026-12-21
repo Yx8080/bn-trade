@@ -20,6 +20,141 @@ const futuresBase = 'https://fapi.binance.com'
 const spotBase = 'https://api.binance.com'
 const user = { apiKey: 'fixture-key', apiSecret: 'fixture-secret' }
 
+const closeOrder = { symbol: 'BTCUSDT', side: 'SELL', type: 'MARKET', positionSide: 'BOTH',
+  quantity: '0.010', reduceOnly: 'true', newClientOrderId: 'fixture-close', newOrderRespType: 'RESULT' }
+function orderFixture(t, respond) {
+  const orders = []
+  const socket = fixtureSocket(request => {
+    if (request.method === 'ticker.book') return JSON.stringify({ id: request.id, status: 200, result: { symbol: request.params.symbol } })
+    orders.push(request)
+    return respond(request)
+  })
+  const api = createBinanceWsApi(() => socket, 'futures')
+  t.after(() => api.close())
+  return { api, orders, socket }
+}
+
+test('only a fresh unbuffered WS can submit a signed order, preserving decimal strings and large IDs', async t => {
+  const now = 1_800_000_000_000
+  t.mock.timers.enable({ apis: ['Date'], now })
+  const { api, orders, socket } = orderFixture(t, ({ id }) =>
+    '{"id":"' + id + '","status":200,"result":{"symbol":"BTCUSDT","orderId":90071992547409931,"clientOrderId":"fixture-close"}}')
+  let recorded = 0
+  const place = () => api.placeIfReady(closeOrder, user, () => { recorded++ })
+  assert.equal(await place(), undefined)
+  await api.warm('BTCUSDT')
+  socket.bufferedAmount = 1
+  assert.equal(await place(), undefined)
+  socket.bufferedAmount = 0
+  assert.equal((await place()).orderId, '90071992547409931')
+  assert.equal(orders[0].method, 'order.place')
+  const { signature, ...fields } = orders[0].params
+  assert.deepEqual(fields, { ...closeOrder, timestamp: now, apiKey: user.apiKey, recvWindow: 5000 })
+  const payload = Object.keys(fields).sort().map(key => key + '=' + fields[key]).join('&')
+  assert.equal(signature, createHmac('sha256', user.apiSecret).update(payload).digest('hex'))
+  t.mock.timers.setTime(now + 31000)
+  assert.equal(await place(), undefined)
+  assert.equal(recorded, 1)
+  assert.equal(orders.length, 1)
+})
+
+test('a guard failure or disconnection during signing leaves no WS order on the wire', async t => {
+  const { api, orders, socket } = orderFixture(t, () => undefined)
+  await api.warm('BTCUSDT')
+  await assert.rejects(api.placeIfReady(closeOrder, user, () => { throw Error('changed') }), /changed/)
+  const request = api.placeIfReady(closeOrder, user, () => assert.fail('not ready'))
+  socket.close()
+  assert.equal(await request, undefined)
+  assert.equal(orders.length, 0)
+})
+
+test('a stalled warmup reconnects within preflight, coalesces probes and reports fresh readiness', async t => {
+  const now = 1_800_000_000_000
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now })
+  const attempted = Promise.withResolvers()
+  const sockets = [], frames = []
+  const api = createBinanceWsApi(() => {
+    const socket = fixtureSocket(({ method, id, params }) => {
+      frames.push(method)
+      if (sockets.length === 1) { attempted.resolve(); return }
+      if (method === 'ticker.book') return JSON.stringify({ id, status: 200, result: { symbol: params.symbol } })
+      return JSON.stringify({ id, status: 200, result: { symbol: params.symbol, orderId: '42', clientOrderId: params.newClientOrderId } })
+    })
+    sockets.push(socket)
+    return socket
+  }, 'futures', () => Date.now() + 75)
+  t.after(() => api.close())
+  assert.equal(api.orderStatus().state, 'idle')
+  const first = api.warm(closeOrder.symbol)
+  assert.equal(api.warm(closeOrder.symbol), first)
+  await attempted.promise
+  assert.equal(api.orderStatus().state, 'warming')
+  const cold = {}
+  assert.equal(await api.placeIfReady(closeOrder, user, () => assert.fail(), cold), undefined)
+  assert.equal(cold.fallback, 'checking')
+  t.mock.timers.tick(2000)
+  await first
+  assert.equal(sockets[0].readyState, 3)
+  assert.equal(api.orderStatus().state, 'unavailable')
+  t.mock.timers.tick(1500)
+  await api.warm(closeOrder.symbol)
+  assert.deepEqual(api.orderStatus(), { state: 'ready', checkedAt: now + 3575, rttMs: 0 })
+  const trace = {}
+  await api.placeIfReady(closeOrder, user, () => {}, trace)
+  assert.equal(trace.warm.readyAt, now + 3575)
+  assert.equal(trace.dispatchedAt, now + 3575)
+  assert.equal(trace.responseAt, now + 3575)
+  assert.equal(sockets.length, 2)
+  assert.deepEqual(frames, ['ticker.book','ticker.book','order.place'])
+  t.mock.timers.tick(15000)
+  assert.equal(api.orderStatus().state, 'idle')
+  assert.equal(await api.placeIfReady(closeOrder, user, () => assert.fail()), undefined)
+})
+
+test('ambiguous WS failures, malformed responses and duplicate IDs must be queried, never resubmitted', async t => {
+  for (const response of [
+    { status: 408, error: { code: -1010 } }, { status: 503, error: { code: -1008 } },
+    { status: 400, error: { code: -1007 } }, { status: 400, error: { code: -4116 } },
+    { status: 400, error: { code: -2010, msg: 'Duplicate order sent.' } },
+    { status: 200, result: null }, { status: 200, result: { ...closeOrder, orderId: 42, clientOrderId: 'another' } },
+  ]) {
+    const { api, orders } = orderFixture(t, ({ id }) => JSON.stringify({ ...response, id }))
+    await api.warm('BTCUSDT')
+    let recorded = false
+    await assert.rejects(api.placeIfReady(closeOrder, user, () => { recorded = true }), { code: 'ORDER_UNKNOWN' })
+    assert.ok(recorded)
+    assert.equal(orders.length, 1)
+  }
+})
+
+test('a missing WS receipt times out with an unknown state and a late receipt cannot match another order', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const sent = Promise.withResolvers()
+  const { api, orders, socket } = orderFixture(t, () => sent.resolve())
+  await api.warm('BTCUSDT')
+  const pending = assert.rejects(api.placeIfReady(closeOrder, user, () => {}), { code: 'ORDER_UNKNOWN' })
+  await sent.promise
+  t.mock.timers.tick(1500)
+  await pending
+  assert.equal(socket.readyState, 3)
+  assert.equal(socket.onmessage, null)
+  assert.equal(orders.length, 1)
+})
+
+test('a WS order rate limit prevents a second submission and preserves retry timing', async t => {
+  const { api, orders } = orderFixture(t, ({ id }) => JSON.stringify({
+    id, status: 429, error: { code: -1003, data: { retryAfter: Date.now() + 95000 } },
+  }))
+  await api.warm('BTCUSDT')
+  let recorded = 0
+  for (let i = 0; i < 2; ++i) {
+    await assert.rejects(api.placeIfReady(closeOrder, user, () => { recorded++ }),
+      error => error.status === 429 && error.code === '-1003' && Number(error.headers['Retry-After']) >= 90)
+  }
+  assert.equal(recorded, 1)
+  assert.equal(orders.length, 1)
+})
+
 test('signed futures reads and stream setup share a connection and recover after it closes', async t => {
   const now = 1_800_000_000_000
   t.mock.timers.enable({ apis: ['Date'], now })

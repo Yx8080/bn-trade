@@ -12,10 +12,12 @@ export function createFundingAnomalyStore(database) {
     },
     saveRules(rules) { save.run(JSON.stringify(rules)) },
     record(event) {
-      return insert.run(event.symbol, event.nextFundingTime, event.kind, JSON.stringify(event)).changes === 1
+      // Keep the existing Binance uniqueness keys and old SQLite records intact.
+      const key = !event.platform || event.platform === 'binance' ? event.symbol : event.platform + ':' + event.symbol
+      return insert.run(key, event.nextFundingTime, event.kind, JSON.stringify(event)).changes === 1
     },
     recent() {
-      return recent.all().map(row => ({ ...JSON.parse(row.payload), id: row.id }))
+      return recent.all().map(row => ({ platform: 'binance', ...JSON.parse(row.payload), id: row.id }))
     },
   }
 }

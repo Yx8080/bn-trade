@@ -28,6 +28,7 @@ export function normalizeCopySignal(portfolioId, row) {
 }
 
 export function createCopySignals(db) {
+  const hyperliquidSample = db.prepare('SELECT payload FROM hyperliquid_monitor_status WHERE address = ?')
   const status = db.prepare(`SELECT start_time AS start, end_time AS end, recovered_at AS recoveredAt, error
     FROM copy_signal_samples WHERE portfolio_id = ?`)
   const fail = db.prepare(`INSERT INTO copy_signal_samples (portfolio_id, error) VALUES (?, ?)
@@ -45,6 +46,25 @@ export function createCopySignals(db) {
   const prune = db.prepare('DELETE FROM copy_signals WHERE time < ?')
 
   return {
+    // This is called inside the same transaction that stores the Hyperliquid fills.
+    recordHyperliquid(events, liveOpens, now) {
+      for (const event of events) {
+        if (event.action !== 'close' && (event.action !== 'open' || !liveOpens?.has(event.id.slice(0, -3)))) continue
+        save.run(event.portfolioId, event.id, event.time, event.symbol, event.direction.toUpperCase(),
+          event.action, now, event.action === 'open' ? String(event.price) : null)
+      }
+      prune.run(now - copySignalHistory)
+    },
+    readHyperliquid(portfolioId, start, end, openings) {
+      const state = JSON.parse(hyperliquidSample.get(portfolioId.slice('hyperliquid:'.length))?.payload ?? '{}')
+      const through = Math.min(state.fillsThrough ?? state.fillsAt ?? 0, end)
+      if (through < start) return null
+      const authorityAt = openings?.now ?? end
+      const live = state.wsFillsAt && authorityAt - state.wsFillsAt < 30_000 && !state.fillError && state.fillsResumeAt == null
+      const signals = select.all(portfolioId, openings?.start ?? start, through)
+        .filter(signal => signal.kind === 'close' || live)
+      return { through, signals }
+    },
     status: id => status.get(id),
     fail: (id, message) => fail.run(id, message),
     publish(id, start, end, signals, now) {

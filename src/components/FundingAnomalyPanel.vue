@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onUnmounted, ref } from 'vue'
 import { Setting } from '@element-plus/icons-vue'
+import { leadSourceNames } from '../portfolios'
 import { formatTradeTime, fundingAnomalyChange, fundingAnomalyLabel, saveFundingAnomalyRules,
   type FundingAnomalyFeed, type FundingAnomalyRules } from '../trades'
 import WorkspaceDialog from './WorkspaceDialog.vue'
@@ -47,7 +48,7 @@ onUnmounted(() => request?.abort())
       <div>
         <h2>资金费率异动</h2>
         <p v-if="feed" class="ticket-hint">
-          {{ feed.rules.scope === 'hourly' ? '每小时结算合约' : '所有已确认的结算周期' }} · 最近 50 条
+          {{ feed.rules.scope === 'hourly' ? '每小时结算合约' : '所有已确认的结算周期' }} · 三个平台最近 50 条中筛选
         </p>
       </div>
       <button class="btn small" type="button" :disabled="!feed" aria-haspopup="dialog" @click="edit">
@@ -59,6 +60,7 @@ onUnmounted(() => request?.abort())
       <table>
         <thead>
           <tr>
+            <th scope="col">平台</th>
             <th scope="col">合约</th>
             <th scope="col">触发原因</th>
             <th scope="col">变化</th>
@@ -68,6 +70,7 @@ onUnmounted(() => request?.abort())
         </thead>
         <tbody>
           <tr v-for="event in feed.events" :key="event.id">
+            <td>{{ leadSourceNames[event.platform] }}</td>
             <td><strong>{{ event.symbol }}</strong></td>
             <td>{{ fundingAnomalyLabel(event) }} <small>{{ event.intervalHours }} 小时结算</small></td>
             <td>{{ fundingAnomalyChange(event) }}</td>
@@ -79,7 +82,7 @@ onUnmounted(() => request?.abort())
     </div>
     <div v-else class="empty-state">
       <strong>{{ feed ? '暂无达到规则的异动' : '正在连接异动提醒' }}</strong>
-      <p v-if="feed">每轮结算先积累 5 分钟基线，费率持续达标 15 秒后提醒。</p>
+      <p v-if="feed">每轮结算先积累 5 分钟基线，至少间隔 15 秒的新报价确认达标后提醒。</p>
     </div>
   </section>
 
@@ -104,7 +107,7 @@ onUnmounted(() => request?.abort())
         <span>翻转前后最低绝对费率（%）</span>
         <input v-model.number="draft.flipPercent" :disabled="saving" type="number" min="0.000001" max="100" step="any" required />
       </label>
-      <p class="ticket-hint">币安确认由 4 或 8 小时切为 1 小时结算时，触发独立提醒。</p>
+      <p class="ticket-hint">三家平台共用阈值，各自计算基线。币安由 4 或 8 小时、欧易由 2、4 或 8 小时切换为每小时结算时，单独提醒。</p>
       <p v-if="error" class="notice error" role="alert">{{ error }}</p>
       <div class="dialog-actions">
         <button class="btn" type="button" :disabled="saving" @click="dismiss">取消</button>

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { ApiError } from '../worker/trading.js'
 import { exactAmount } from './observed-trades.js'
+import { monitorUnderlying } from '../shared/lead-portfolios.js'
 
 // The shortest decimal representation of any finite Number fits this scale.
 const scale = 324
@@ -39,12 +40,13 @@ function addOpening(cycle, trade, quantity, notional) {
   cycle.entryValue = sum(cycle.entryValue, notional)
 }
 
-function addClosing(cycle, trade, observedId, quantity, notional) {
+function addClosing(cycle, trade, observedId, quantity, notional, observedAt) {
   cycle.asset = trade.quoteAsset?.trim() || cycle.asset || trade.symbol.match(/(USDT|USDC)$/)?.[1] || ''
   cycle.closedVolume += quantity
   cycle.exitValue = sum(cycle.exitValue, notional)
   cycle.lastClose = trade
   cycle.lastCloseId = observedId
+  cycle.lastCloseObservedAt = observedAt
   if (trade.totalPnl == null) {
     cycle.missingPnl = true
   } else {
@@ -58,7 +60,7 @@ function scanPositions(trades, assignments, onClosed, observe) {
   const manual = new Map()
   let unmatchedCloses = 0
   for (const { payload, observedId, observedAt } of trades) {
-    const trade = JSON.parse(payload)
+    const trade = typeof payload === 'string' ? JSON.parse(payload) : payload
     const { symbol, positionSide, positionId, executedQty, avgPrice, quoteQuantity, totalPnl } = trade
     const key = symbol + ':' + positionSide
     const opening = isOpening(trade)
@@ -67,7 +69,7 @@ function scanPositions(trades, assignments, onClosed, observe) {
     const manualId = assignments.get(observedId)
     if (manualId && onClosed) {
       const group = manual.get(manualId) ?? newCycle()
-      addClosing(group, trade, observedId, quantity, notional)
+      addClosing(group, trade, observedId, quantity, notional, observedAt)
       manual.set(manualId, group)
     }
 
@@ -98,7 +100,7 @@ function scanPositions(trades, assignments, onClosed, observe) {
     cycle.remaining -= quantity
     // Assigned closes still reduce the observed balance. Their volume and P&L belong to the manual row.
     if (!manualId) {
-      addClosing(cycle, trade, observedId, quantity, notional)
+      addClosing(cycle, trade, observedId, quantity, notional, observedAt)
       observe?.(trade, observedId, cycle, observedAt)
     }
     if (cycle.remaining > 0n) continue
@@ -114,6 +116,62 @@ function scanPositions(trades, assignments, onClosed, observe) {
     onClosed?.(cycle, id, true)
   }
   return { open, unmatchedCloses }
+}
+
+function* positionTradeIncrements(records) {
+  const cumulative = new Map()
+  for (const row of records) {
+    const trade = JSON.parse(row.payload)
+    const recorded = units(trade.executedQty)
+    const final = units(row.finalQuantity)
+    const total = recorded > final ? final : recorded
+    const previous = cumulative.get(row.observedId) ?? { quantity: 0n, value: 0 }
+    if (total <= previous.quantity) continue
+    const notional = trade.quoteQuantity > 0 ? trade.quoteQuantity
+      : trade.avgPrice > 0 ? trade.avgPrice * trade.executedQty : null
+    const value = notional === null || total === recorded ? notional : notional * amount(total) / trade.executedQty
+    const quantity = amount(total - previous.quantity)
+    const delta = value == null || previous.value == null ? null : value - previous.value
+    const quoteQuantity = delta > 0 && Number.isFinite(delta) ? delta : null
+    cumulative.set(row.observedId, { quantity: total, value })
+    yield { observedAt: row.observedAt, observedId: row.observedId + ':' + row.revision,
+      payload: { ...trade, executedQty: quantity, quoteQuantity, avgPrice: quoteQuantity === null ? null : quoteQuantity / quantity } }
+  }
+}
+
+function binancePaperCopyEvents(portfolioId, records, startTime) {
+  const balances = new Map()
+  const events = []
+  for (const { payload: trade, observedId, observedAt } of positionTradeIncrements(records)) {
+    const { symbol, positionSide, positionId, orderUpdateTime: time, avgPrice, executedQty } = trade
+    const direction = positionSide.toLowerCase()
+    const key = symbol + ':' + direction
+    const prior = balances.get(key)
+    const base = prior?.positionId && positionId && prior.positionId !== positionId ? undefined : prior
+    const positionKey = base?.positionKey ?? (positionId ? key + ':' + positionId : key)
+    const previous = base?.size
+    const delta = units(executedQty)
+    const opening = isOpening(trade)
+    let action
+    let newSize
+    let previousQuantity = previous === undefined ? null : amount(previous)
+    if (opening) {
+      action = previous === undefined ? 'increase' : previous ? 'add' : 'open'
+      newSize = (previous ?? 0n) + delta
+    } else if (previous === undefined || delta > previous) {
+      // The public archive may start mid-position or miss a disclosure.
+      action = 'decrease'
+      previousQuantity = null
+    } else {
+      newSize = previous - delta
+      action = newSize ? 'reduce' : 'close'
+    }
+    if (newSize === undefined) balances.delete(key)
+    else balances.set(key, { size: newSize, positionId: positionId ?? base?.positionId, positionKey })
+    if (time >= startTime) events.push({ id: observedId, portfolioId, source: 'binance', positionKey, symbol, direction,
+      action, time, observedAt, price: avgPrice, quantity: executedQty, previousQuantity })
+  }
+  return events
 }
 
 function summarizeGroup(group, lastTrade, revision) {
@@ -150,14 +208,27 @@ function groupCursor(value, scope, latest) {
 }
 
 export function createObservedPositions(db) {
-  const trades = db.prepare(`
-    SELECT trade_key AS observedId, payload, observed_at AS observedAt FROM observed_trades
-    WHERE portfolio_id=? AND superseded_at_revision IS NULL
-    ORDER BY updated_at, coalesce(payload ->> '$.orderTime', updated_at), revision
-  `)
+  const currentTrades = `SELECT trade_key AS observedId, payload, observed_at AS observedAt FROM observed_trades
+    WHERE portfolio_id=? AND superseded_at_revision IS NULL`
+  const tradeOrder = ` ORDER BY updated_at, coalesce(payload ->> '$.orderTime', updated_at), revision`
+  const trades = db.prepare(currentTrades + tradeOrder)
+  const mailTrades = db.prepare(currentTrades + ` AND updated_at<=? AND (payload ->> '$.executedQty')>0
+    AND (payload ->> '$.positionSide') IN ('LONG','SHORT') AND (payload ->> '$.side') IN ('BUY','SELL')` + tradeOrder)
   const archive = db.prepare(`SELECT trade_key AS observedId, payload, observed_at AS observedAt FROM observed_trades
     WHERE portfolio_id=? AND revision<=? AND (superseded_at_revision IS NULL OR superseded_at_revision>?)
     ORDER BY updated_at, coalesce(payload ->> '$.orderTime', updated_at), revision`)
+  const contractTrades = db.prepare(`SELECT trade_key AS observedId, revision, payload, observed_at AS observedAt,
+    last_value(json_extract(payload, '$.executedQty')) OVER
+      (PARTITION BY trade_key ORDER BY revision ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS finalQuantity
+    FROM observed_trades WHERE portfolio_id=? AND updated_at<=?
+      AND json_extract(payload, '$.symbol') IN (SELECT value FROM json_each(?))
+    ORDER BY updated_at, coalesce(payload ->> '$.orderTime', updated_at), revision`)
+  const openingSymbols = db.prepare(`SELECT DISTINCT payload ->> '$.symbol' AS symbol FROM observed_trades
+    WHERE portfolio_id=? AND updated_at BETWEEN ? AND ?
+    AND ((payload ->> '$.positionSide' = 'LONG' AND payload ->> '$.side' = 'BUY')
+      OR (payload ->> '$.positionSide' = 'SHORT' AND payload ->> '$.side' = 'SELL'))`)
+  const paperCopySymbols = db.prepare(`SELECT DISTINCT payload ->> '$.symbol' AS symbol FROM observed_trades
+    WHERE portfolio_id=? AND updated_at BETWEEN ? AND ?`)
   const latest = db.prepare('SELECT coalesce(max(revision), 0) AS revision FROM observed_trades')
   const assigned = db.prepare(`SELECT trade_key AS tradeId, position_id AS positionId
     FROM observed_position_trades WHERE portfolio_id=?`)
@@ -170,6 +241,19 @@ export function createObservedPositions(db) {
     VALUES (?,?,?) ON CONFLICT (portfolio_id, trade_key) DO NOTHING`)
   const unassign = db.prepare(`DELETE FROM observed_position_trades
     WHERE portfolio_id=? AND position_id=?`)
+  const missingSnapshots = db.prepare(`SELECT DISTINCT t.portfolio_id AS portfolioId FROM observed_trades t
+    WHERE t.superseded_at_revision IS NULL AND NOT EXISTS
+      (SELECT 1 FROM observed_position_snapshots s WHERE s.portfolio_id=t.portfolio_id)`)
+  const writeSnapshot = db.prepare(`INSERT INTO observed_position_snapshots
+    (portfolio_id, closed_rows, pnl_by_asset, wins, with_pnl, closed_count, excluded_closes)
+    VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(portfolio_id) DO UPDATE SET
+      closed_rows=excluded.closed_rows, pnl_by_asset=excluded.pnl_by_asset, wins=excluded.wins,
+      with_pnl=excluded.with_pnl, closed_count=excluded.closed_count, excluded_closes=excluded.excluded_closes`)
+  const snapshotSources = `FROM json_each(?) ids LEFT JOIN observed_position_snapshots s ON s.portfolio_id=ids.value
+    ORDER BY ids.key`
+  const savedRows = db.prepare('SELECT ids.value AS portfolioId, s.closed_rows AS rows ' + snapshotSources)
+  const savedSummaries = db.prepare(`SELECT ids.value AS portfolioId, s.pnl_by_asset AS assets, s.wins, s.with_pnl AS withPnl,
+    s.closed_count AS total, s.excluded_closes AS excluded ` + snapshotSources)
 
   function scan(portfolioId, onClosed, observe, revision) {
     const assignments = new Map(assigned.all(portfolioId).map(row => [row.tradeId, row.positionId]))
@@ -207,7 +291,140 @@ export function createObservedPositions(db) {
     })
   }
 
+  // Use the same position replay after data changes, including revisions and late trades.
+  // The caller commits the snapshots together with the trades or manual assignments.
+  function refreshSnapshot(portfolioId) {
+    const positions = []
+    const totals = new Map()
+    let wins = 0
+    let withPnl = 0
+    let excludedCloses = 0
+    function addPnl(cycle, kind) {
+      if (cycle.disclosedPnl == null) return
+      if (!cycle.asset) {
+        excludedCloses += cycle.disclosedCloses
+        return
+      }
+      const entry = totals.get(cycle.asset) ?? { closed: null, partial: null }
+      entry[kind] = (entry[kind] ?? 0n) + cycle.disclosedPnl
+      totals.set(cycle.asset, entry)
+    }
+    const { open, unmatchedCloses } = scan(portfolioId, (cycle, positionId, manual) => {
+      const trade = cycle.lastClose
+      const closedVolume = amount(cycle.closedVolume)
+      const disclosedPnl = cycle.disclosedPnl == null ? null : amount(cycle.disclosedPnl)
+      positions.push({
+        positionId,
+        symbol: trade.symbol,
+        side: trade.positionSide === 'LONG' ? 'Long' : 'Short',
+        asset: cycle.asset,
+        opened: cycle.opened,
+        closed: trade.orderUpdateTime,
+        ...(cycle.lastCloseObservedAt != null && { observedAt: cycle.lastCloseObservedAt }),
+        avgCost: manual || cycle.entryValue == null ? null : cycle.entryValue / amount(cycle.volume),
+        avgClosePrice: cycle.exitValue == null ? null : cycle.exitValue / closedVolume,
+        closedVolume,
+        closingPnl: cycle.missingPnl ? null : disclosedPnl,
+        ...(cycle.missingPnl && disclosedPnl != null ? { disclosedPnl } : {}),
+        ...(manual ? { manual: true } : {}),
+        roi: null,
+      })
+      addPnl(cycle, 'closed')
+      if (!cycle.missingPnl && cycle.disclosedPnl != null) {
+        withPnl++
+        if (cycle.disclosedPnl > 0n) wins++
+      }
+    })
+    for (const cycle of open.values()) addPnl(cycle, 'partial')
+    // Store exact units so combining portfolios preserves the original decimal totals.
+    const assets = [...totals].map(([asset, { closed, partial }]) =>
+      [asset, closed?.toString() ?? null, partial?.toString() ?? null])
+    writeSnapshot.run(portfolioId, JSON.stringify(positions), JSON.stringify(assets),
+      wins, withPnl, positions.length, excludedCloses + unmatchedCloses)
+  }
+
+  function closedRows(ids, combined = true) {
+    const positions = savedRows.all(JSON.stringify([...new Set(ids)])).flatMap(({ portfolioId, rows }) =>
+      rows ? JSON.parse(rows).map(({ observedAt, ...row }) => ({
+        ...row,
+        ...(combined ? { portfolioId, ...(observedAt != null && { observedAt }) } : {}),
+      })) : [])
+    return positions.reverse().sort((a, b) => b.closed - a.closed)
+  }
+
+  function openContracts(portfolioId, symbols, at, { onOpening, onClosed } = {}) {
+    const basis = new WeakMap()
+    const records = positionTradeIncrements(contractTrades.iterate(portfolioId, at, JSON.stringify(symbols)))
+    const { open } = scanPositions(records, new Map(), onClosed, (trade, id, cycle) => {
+      if (!isOpening(trade)) return
+      const remaining = amount(cycle.remaining - units(trade.executedQty))
+      const previousPrice = basis.get(cycle)?.avgOpenPrice
+      // Closing part of a position leaves the entry price of the remaining size intact.
+      const remainingCost = remaining === 0 ? 0 : previousPrice == null ? null : remaining * previousPrice
+      const cost = sum(remainingCost, trade.quoteQuantity)
+      const price = cost === null ? null : cost / amount(cycle.remaining)
+      basis.set(cycle, { symbol: trade.symbol, positionSide: trade.positionSide,
+        avgOpenPrice: price > 0 && Number.isFinite(price) ? price : null })
+      onOpening?.(trade, id, cycle)
+    })
+    return [...open.values()].map(cycle => ({
+      ...basis.get(cycle), groupId: cycle.firstTradeId, remaining: amount(cycle.remaining),
+    }))
+  }
+
   return {
+    paperCopyEvents(portfolioId, startTime, endTime) {
+      const symbols = paperCopySymbols.all(portfolioId, startTime, endTime).map(({ symbol }) => symbol)
+      return symbols.length
+        ? binancePaperCopyEvents(portfolioId, contractTrades.iterate(portfolioId, endTime, JSON.stringify(symbols)), startTime)
+        : []
+    },
+    closedRows,
+    openContracts,
+    refreshSnapshot,
+    backfillSnapshots() {
+      for (const { portfolioId } of missingSnapshots.all()) refreshSnapshot(portfolioId)
+    },
+    mailActions(portfolioId, start, end) {
+      const actions = new Map()
+      scanPositions(mailTrades.iterate(portfolioId, end), new Map(), undefined, (trade, id, cycle) => {
+        if (trade.orderUpdateTime < start || !cycle || cycle.remaining < 0n) return
+        const action = isOpening(trade) ? (cycle.remaining === units(trade.executedQty) ? 'open' : 'add')
+          : (cycle.remaining === 0n ? 'close' : 'reduce')
+        actions.set(id, action)
+      })
+      return actions
+    },
+    openings(portfolioId, start, end) {
+      const symbols = openingSymbols.all(portfolioId, start, end).map(row => row.symbol)
+      if (!symbols.length) return []
+      const openings = new Map()
+      const positions = openContracts(portfolioId, symbols, end, {
+        onOpening(trade, id, cycle) {
+          const { symbol, baseAsset, quoteAsset, positionSide, orderId, executedQty, quoteQuantity, orderUpdateTime } = trade
+          if (id === cycle.firstTradeId && orderUpdateTime >= start) {
+            openings.set(id, { id, symbol, baseAsset, quoteAsset, side: positionSide, orderId, time: orderUpdateTime,
+              quantity: executedQty, notional: quoteQuantity })
+            return
+          }
+          const entry = openings.get(cycle.firstTradeId)
+          if (entry && orderId != null && orderId === entry.orderId) {
+            entry.quantity += executedQty
+            entry.notional = sum(entry.notional, quoteQuantity)
+          }
+        },
+        onClosed(cycle) {
+          const entry = openings.get(cycle.firstTradeId)
+          if (entry) entry.closed = true
+        },
+      })
+      for (const position of positions) {
+        const entry = openings.get(position.groupId)
+        if (entry) entry.position = position
+      }
+      return [...openings.values()]
+    },
+
     page(selection, pageNumber, pageSize) {
       const combined = Array.isArray(selection)
       const ids = combined ? selection : [selection]
@@ -216,66 +433,52 @@ export function createObservedPositions(db) {
         || pageSize < 1 || pageSize > 50 || !Number.isSafeInteger((pageNumber - 1) * pageSize)) {
         throw new ApiError(400, 'INVALID_POSITION_QUERY', '组合或分页参数无效。')
       }
-      const positions = []
-      db.exec('BEGIN')
-      try {
-        for (const portfolioId of new Set(ids)) {
-          scan(portfolioId, (cycle, positionId, manual) => {
-            const trade = cycle.lastClose
-            const closedVolume = amount(cycle.closedVolume)
-            const disclosedPnl = cycle.disclosedPnl == null ? null : amount(cycle.disclosedPnl)
-            positions.push({
-              positionId,
-              ...(combined ? { portfolioId } : {}),
-              symbol: trade.symbol,
-              side: trade.positionSide === 'LONG' ? 'Long' : 'Short',
-              asset: cycle.asset,
-              opened: cycle.opened,
-              closed: trade.orderUpdateTime,
-              avgCost: manual || cycle.entryValue == null ? null : cycle.entryValue / amount(cycle.volume),
-              avgClosePrice: cycle.exitValue == null ? null : cycle.exitValue / closedVolume,
-              closedVolume,
-              closingPnl: cycle.missingPnl ? null : disclosedPnl,
-              ...(cycle.missingPnl && disclosedPnl != null ? { disclosedPnl } : {}),
-              ...(manual ? { manual: true } : {}),
-              roi: null,
-            })
-          })
-        }
-      } finally {
-        db.exec('COMMIT')
-      }
-      positions.reverse().sort((a, b) => b.closed - a.closed)
+      const positions = closedRows(ids, combined)
       const offset = (pageNumber - 1) * pageSize
       return { rows: positions.slice(offset, offset + pageSize), total: positions.length, pageSize }
     },
 
-    monitorPage({ portfolioId, startTime, endTime, symbol = '', status = '', cursor, pageSize }) {
+    monitorPage({ portfolioId, startTime, endTime, symbol = '', status = '', underlying = '', heldAssets, cursor, pageSize,
+      includeNotional = false, all = false }) {
       if (!validPortfolio(portfolioId) || !Number.isSafeInteger(startTime) || startTime < 0 ||
         !Number.isSafeInteger(endTime) || endTime < startTime || typeof symbol !== 'string' ||
+        typeof underlying !== 'string' || underlying.length > 64 ||
         (status !== '' && !monitorStatuses.has(status)) ||
-        !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 50) {
+        !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 50 || (all && cursor !== undefined)) {
         throw new ApiError(400, 'INVALID_POSITION_QUERY', '仓位查询参数无效。')
       }
       const filter = symbol.trim().toUpperCase()
+      const assetFilter = underlying.trim().toUpperCase()
       const scopeParts = [portfolioId, startTime, endTime, filter]
       if (status) scopeParts.push(status)
+      if (assetFilter) scopeParts.push(['underlying', assetFilter])
+      if (heldAssets) scopeParts.push(['heldAssets', [...heldAssets].sort()])
       const scope = createHash('sha256').update(JSON.stringify(scopeParts)).digest('hex')
       const boundary = groupCursor(cursor, scope, latest.get().revision)
       const matches = monitorGroups(portfolioId, boundary.revision).flatMap(group => {
-        if ((status && group.status !== status) || !group.records[0].symbol.toUpperCase().includes(filter)) return []
+        const first = group.records[0]
+        const asset = (assetFilter || heldAssets) && monitorUnderlying('binance', first)
+        if ((status && group.status !== status) || !first.symbol.toUpperCase().includes(filter) ||
+          (assetFilter && asset !== assetFilter) || (heldAssets && !heldAssets.has(asset))) return []
         const trade = group.records.findLast(row => row.orderUpdateTime >= startTime && row.orderUpdateTime <= endTime)
         return trade ? [{ group, trade, time: trade.orderUpdateTime }] : []
       })
       matches.sort((a, b) => b.time - a.time || a.group.groupId.localeCompare(b.group.groupId))
       const remaining = boundary.groupId == null ? matches : matches.filter(({ group, time }) =>
         time < boundary.time || (time === boundary.time && group.groupId > boundary.groupId))
-      const page = remaining.slice(0, pageSize)
+      const page = all ? remaining : remaining.slice(0, pageSize)
       const list = page.map(({ group, trade }) => summarizeGroup(group, trade, boundary.revision))
-      if (remaining.length <= pageSize) return { list, total: matches.length }
+      const response = { list, total: matches.length }
+      if (includeNotional) {
+        response.openPositions = matches.flatMap(({ group, trade }) => group.status === 'open' ? [{
+          groupId: group.groupId, symbol: trade.symbol, positionSide: trade.positionSide,
+            remaining: amount(group.cycle.remaining), asset: group.cycle.asset, baseAsset: group.records[0].baseAsset,
+        }] : [])
+      }
+      if (all || remaining.length <= pageSize) return response
       const { group, time } = page.at(-1)
       const next = Buffer.from(JSON.stringify([scope, boundary.revision, time, group.groupId])).toString('base64url')
-      return { list, total: matches.length, cursor: next }
+      return { ...response, cursor: next }
     },
 
     monitorDetails(portfolioId, groupId, revision, pageNumber, pageSize) {
@@ -317,6 +520,7 @@ export function createObservedPositions(db) {
             throw new ApiError(409, 'POSITION_ALREADY_MATCHED', '所选成交的仓位已匹配，请刷新后查看。')
           }
           for (const id of ids) assign.run(portfolioId, id, positionId)
+          refreshSnapshot(portfolioId)
         }
         db.exec('COMMIT')
       } catch (error) {
@@ -331,7 +535,14 @@ export function createObservedPositions(db) {
         !positionId.startsWith('manual-') || !observedKey.test(positionId.slice(7))) {
         throw new ApiError(400, 'INVALID_MANUAL_POSITION', '请选择有效的手动归集仓位。')
       }
-      unassign.run(portfolioId, positionId)
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        if (unassign.run(portfolioId, positionId).changes) refreshSnapshot(portfolioId)
+        db.exec('COMMIT')
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
       return { positionId }
     },
 
@@ -339,33 +550,16 @@ export function createObservedPositions(db) {
       const totals = new Map()
       const closedPositions = []
       let excludedCloses = 0
-      function add(cycle, kind) {
-        if (cycle.disclosedPnl == null) return
-        if (!cycle.asset) {
-          excludedCloses += cycle.disclosedCloses
-          return
+      for (const { portfolioId, wins, withPnl, total, excluded, assets } of savedSummaries.all(JSON.stringify([...new Set(portfolioIds)]))) {
+        closedPositions.push({ portfolioId, wins: wins ?? 0, withPnl: withPnl ?? 0, total: total ?? 0 })
+        excludedCloses += excluded ?? 0
+        if (!assets) continue
+        for (const [asset, closed, partial] of JSON.parse(assets)) {
+          const entry = totals.get(asset) ?? { closed: null, partial: null }
+          if (closed != null) entry.closed = (entry.closed ?? 0n) + BigInt(closed)
+          if (partial != null) entry.partial = (entry.partial ?? 0n) + BigInt(partial)
+          totals.set(asset, entry)
         }
-        const entry = totals.get(cycle.asset) ?? { closed: null, partial: null }
-        entry[kind] = (entry[kind] ?? 0n) + cycle.disclosedPnl
-        totals.set(cycle.asset, entry)
-      }
-      db.exec('BEGIN')
-      try {
-        for (const id of new Set(portfolioIds)) {
-          const positions = { portfolioId: id, wins: 0, withPnl: 0, total: 0 }
-          const { open, unmatchedCloses } = scan(id, cycle => {
-            add(cycle, 'closed')
-            positions.total++
-            if (cycle.missingPnl || cycle.disclosedPnl == null) return
-            positions.withPnl++
-            if (cycle.disclosedPnl > 0n) positions.wins++
-          })
-          closedPositions.push(positions)
-          excludedCloses += unmatchedCloses
-          for (const cycle of open.values()) add(cycle, 'partial')
-        }
-      } finally {
-        db.exec('COMMIT')
       }
       const assets = [...totals].sort(([a], [b]) => a.localeCompare(b)).map(([asset, { closed, partial }]) => ({
         asset,

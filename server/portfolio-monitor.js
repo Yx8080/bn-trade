@@ -77,7 +77,8 @@ export function createPortfolioMonitor({ fetchBinance, getStore, getPortfolioIds
 
   function feedStatus(feed) {
     return { portfolioId: feed.id, startedAt: feed.startedAt, lastSuccessAt: feed.lastSuccessAt,
-      syncing: feed.sampledThrough < 0, lastPositionChangeAt: feed.lastPositionChangeAt, error: feed.error }
+      syncing: feed.sampledThrough < 0, sampledThrough: feed.sampledThrough < 0 ? null : feed.sampledThrough,
+      lastPositionChangeAt: feed.lastPositionChangeAt, error: feed.error }
   }
 
   function status(ids) {
@@ -146,7 +147,7 @@ export function createPortfolioMonitor({ fetchBinance, getStore, getPortfolioIds
     })
     if (visible.length) {
       const observedAt = now()
-      const changed = getStore().record(feed.id, { startTime, endTime, rows: visible, observedAt })
+      const changed = getStore().record(feed.id, { startTime, endTime, rows: visible, observedAt, deferPaperCopy: true })
       // An older entry can complete a position whose close was already saved.
       if (changed.length) feed.lastPositionChangeAt = observedAt
     }
@@ -172,6 +173,9 @@ export function createPortfolioMonitor({ fetchBinance, getStore, getPortfolioIds
         }
         if (getCopySignals().publish(feed.id, startTime, endTime, signals.values(), now())) onCopyUpdate?.(feed.id)
       }
+      // Binance pages newest-first. Only release paper signals once the full
+      // range is archived, so a close cannot overtake an entry on an older page.
+      getStore().recordPaperRange?.(feed.id, Math.max(startTime, query.archiveSince), endTime)
       feed.sampledThrough = endTime
       if (endTime >= feed.endTime - recentOverlap) delete feed.querySpan
       feed.history = undefined

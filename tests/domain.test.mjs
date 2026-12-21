@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { fetchObservedTrades, fetchClosedPositions, fetchObservationStatus, saveMonitoredPortfolios, formatAmount, formatFee, formatNumber, formatTradeAmount, TradeRequestError } from '../src/trades.ts'
+import { fetchObservedTrades, fetchClosedPositions, fetchObservationStatus, fetchPositionAdjustmentFills, formatAdjustmentCount, saveMonitoredPortfolios, formatAmount, formatFee, formatNumber, formatTradeAmount, TradeRequestError } from '../src/trades.ts'
 import { formatReturnRate, linearPnl, linearPnlFromMargin, marginReturn, reportedPnl } from '../src/pnl.ts'
 import { loadWatchlist, saveWatchlist } from '../src/portfolios.ts'
 
@@ -35,7 +35,7 @@ test('盈亏和手续费以固定小数位显示，价格保留原有精度', ()
 test('公开查询保留服务端错误说明和限流时间，纯文本错误回退到 HTTP 状态', async t => {
   const fetch = t.mock.method(globalThis, 'fetch', () =>
     Response.json({ message: '服务端连接币安超时。' }, { status: 504, headers: { 'Retry-After': '12' } }))
-  await assert.rejects(fetchClosedPositions(['1'], 1), error =>
+  await assert.rejects(fetchClosedPositions(['1']), error =>
     error instanceof TradeRequestError && error.message === '服务端连接币安超时。'
       && error.status === 504 && error.retryAfterMs === 12_000)
   fetch.mock.mockImplementation(() => new Response('<html>Bad gateway</html>', { status: 502 }))
@@ -100,22 +100,49 @@ test('保证金收益率按比例显示并保留正负方向，缺少有效保�
   assert.equal(formatReturnRate(marginReturn(10, NaN)), '—')
 })
 
-test('完整仓位按所选组合合并分页，保留组合、结算币种与未披露盈亏', async t => {
+test('已平仓位一次读取所选组合，保留组合、结算币种与未披露盈亏', async t => {
   const position = { symbol: 'ETHUSDT', positionId: '1173503880041443328', asset: 'USDT',
     side: 'Long', closed: 1795445614673, roi: 0.03, portfolioId: '123' }
   t.mock.method(globalThis, 'fetch', (url, init) => {
     assert.equal(url, '/api/monitor/positions')
     assert.equal(init.method, 'POST')
-    assert.deepEqual(JSON.parse(init.body), { portfolioIds: ['123', '456'], pageNumber: 2, pageSize: 10 })
-    return Response.json({ total: 12, pageSize: 10, rows: [
+    assert.deepEqual(JSON.parse(init.body), { portfolioIds: ['123', '456'], all: true })
+    return Response.json({ total: 2, rows: [
       { ...position, closingPnl: -14523.75111698 },
       { ...position, positionId: '2', closingPnl: null, portfolioId: '456' },
     ] })
   })
-  const result = await fetchClosedPositions(['123', '456'], 2)
-  assert.equal(result.total, 12)
+  const result = await fetchClosedPositions(['123', '456'])
+  assert.equal(result.total, 2)
   assert.deepEqual(result.rows.map(row => [row.positionId, row.closingPnl, row.asset, row.portfolioId]),
     [['1173503880041443328', -14523.75111698, 'USDT', '123'], ['2', null, 'USDT', '456']])
+})
+
+test('加减仓成交明细沿用异动类型并按时间倒序，减仓含平仓，同一订单保留逐笔成交', async t => {
+  const fills = [
+    { id: 'a', orderId: '1', time: 1000, action: 'reduce' },
+    { id: 'b', orderId: '2', time: 2000, action: 'add' },
+    { id: 'c', orderId: '2', time: 2001, action: 'add' },
+    { id: 'd', orderId: '3', time: 3000, action: 'close' },
+  ]
+  t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(new URL(url, 'http://localhost').searchParams.get('endTime'), '4000')
+    return Response.json({ fills })
+  })
+  const ids = async kind => (await fetchPositionAdjustmentFills('', 'wallet', 'BTC:SHORT', new AbortController().signal, kind, 4000))
+    .map(fill => fill.id)
+  assert.deepEqual(await ids('added'), ['c', 'b'])
+  assert.deepEqual(await ids('reduced'), ['d', 'a'])
+  assert.deepEqual(await ids(''), ['d', 'c', 'b', 'a'])
+  assert.deepEqual(await ids(), ['d', 'c', 'b', 'a'])
+})
+
+test('缺订单号时保留真实成交笔数，区分拆单与已识别订单', () => {
+  const count = (fillCount, orderCount, fillsWithoutOrderId) =>
+    formatAdjustmentCount({ fillCount, orderCount, fillsWithoutOrderId })
+  assert.equal(count(2, 1, 0), '2 笔成交 · 1 单')
+  assert.equal(count(5_001, 1, 4_999), '5,001 笔成交 · 已识别 1 单')
+  assert.equal(count(4, 0, 4), '4 笔成交 · 订单号缺失')
 })
 
 test('组合状态只读，保存操作单独提交后台组合配置', async t => {

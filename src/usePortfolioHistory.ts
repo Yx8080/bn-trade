@@ -1,39 +1,39 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { hyperliquidAddress, isBinancePortfolioId } from '../shared/lead-portfolios.js'
 import type { LeadPortfolio } from './portfolios'
-import { fetchObservationStatus, fetchObservedPositionGroups, fetchPositionPnl,
-  type ObservedPositionGroup, type ObservedPositionStatus, type ObservationStatus, type PositionPnlSummary } from './trades'
+import { fetchObservationStatus, fetchObservedPositionGroups, fetchPositionPnl, subscribeHyperliquidUpdates,
+  type ObservedPositionGroup, type ObservationStatus, type PositionNotionalSummary,
+  type PositionPnlSummary } from './trades'
 
 interface PortfolioResult {
   id: string
   records: ObservedPositionGroup[]
-  nextPage?: { cursor: string; endTime: number }
   loading: boolean
-  paging: boolean
   loaded: boolean
   error: string
-  pagingError: string
   observation?: ObservationStatus
   refreshedAt: number
+  notional?: PositionNotionalSummary
+  valuedAt?: number
+}
+
+export interface MonitoredPosition extends ObservedPositionGroup {
+  portfolioId: string
+  key: string
 }
 
 const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : '暂时无法连接本地服务。'
 
-export function usePortfolioHistory(entries: LeadPortfolio[]) {
+export function usePortfolioHistory(entries: LeadPortfolio[], heldAssets?: () => string | undefined) {
   const symbolInput = ref('')
   const symbolFilter = ref('')
-  const positionStatus = ref<ObservedPositionStatus | ''>('open')
   const portfolios = ref<PortfolioResult[]>(entries.map(({ id }) => ({
-    id, records: [], loading: false, paging: false, loaded: false, error: '', pagingError: '', refreshedAt: 0,
+    id, records: [], loading: false, loaded: false, error: '', refreshedAt: 0,
   })))
-  const names = new Map(entries.filter(entry => entry.name).map(entry => [entry.id, entry.name]))
-  const portfolioName = (id: string) => names.get(id) ?? id
   const statusError = ref('')
   const positionPnl = ref<PositionPnlSummary>()
   const positionPnlError = ref('')
-  const pinnedAt = ref<number>()
-  const pinned = computed(() => pinnedAt.value !== undefined)
   const loading = computed(() => portfolios.value.some(p => p.loading))
-  const paging = computed(() => portfolios.value.some(p => p.paging))
   const updatedAtById = computed(() => {
     const updated: Record<string, number> = {}
     for (const portfolio of portfolios.value) {
@@ -42,11 +42,13 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
     }
     return updated
   })
-  const positionGroups = computed(() => portfolios.value.flatMap(portfolio => portfolio.records
-    .map(record => ({ ...record, portfolioId: portfolio.id }))).sort((a, b) => b.updatedAt - a.updatedAt))
+  const positionGroups = computed<MonitoredPosition[]>(() => portfolios.value.flatMap(portfolio => portfolio.records
+    .map(record => ({ ...record, portfolioId: portfolio.id, key: portfolio.id + ':' + record.groupId })))
+    .sort((a, b) => b.updatedAt - a.updatedAt))
 
   let reads = new AbortController()
   let visit: AbortController | undefined
+  let stopHyperliquidUpdates: (() => void) | undefined
   let timer: number | undefined
   let manualRevision = 0
   let reloadPositionPnl: (() => Promise<void>) | undefined
@@ -59,35 +61,29 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
     void reloadPositionPnl?.()
   }
 
-  async function read(portfolio: PortfolioResult, more = false) {
-    const next = more ? portfolio.nextPage : undefined
-    if (portfolio.loading || (more && !next)) return
+  async function read(portfolio: PortfolioResult) {
+    const assets = heldAssets?.()
+    if (assets === '' || portfolio.loading) return
     const signal = reads.signal
-    const endTime = next?.endTime ?? pinnedAt.value ?? Date.now()
     const sampledAt = portfolio.observation?.lastSuccessAt ?? 0
     portfolio.loading = true
-    portfolio.paging = more
     try {
-      const page = await fetchObservedPositionGroups({ portfolioId: portfolio.id, startTime: 0, endTime,
-        symbol: symbolFilter.value, status: positionStatus.value || undefined }, next?.cursor, signal)
+      const data = await fetchObservedPositionGroups({ portfolioId: portfolio.id, startTime: 0, endTime: Date.now(),
+        symbol: symbolFilter.value, status: 'open', notional: true, heldAssets: assets }, signal)
       if (signal.aborted) return
-      if (next) {
-        const existing = new Set(portfolio.records.map(row => row.groupId))
-        portfolio.records.push(...page.list.filter(row => !existing.has(row.groupId)))
-      } else {
-        portfolio.records = page.list
-        portfolio.refreshedAt = sampledAt
-        portfolio.error = ''
-      }
-      portfolio.nextPage = page.cursor ? { cursor: page.cursor, endTime } : undefined
+      portfolio.records = data.list
+      portfolio.refreshedAt = sampledAt
+      portfolio.notional = data.notional
+      portfolio.valuedAt = data.notional ? Date.now() : undefined
+      portfolio.error = ''
       portfolio.loaded = true
-      portfolio.pagingError = ''
     } catch (cause) {
-      if (!signal.aborted) portfolio[next ? 'pagingError' : 'error'] = errorMessage(cause)
+      if (!signal.aborted) portfolio.error = errorMessage(cause)
     } finally {
       if (!signal.aborted) {
         portfolio.loading = false
-        portfolio.paging = false
+        const newest = portfolio.observation?.lastSuccessAt ?? 0
+        if (!portfolio.error && newest > sampledAt && hyperliquidAddress(portfolio.id)) void read(portfolio)
       }
     }
   }
@@ -97,56 +93,55 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
     reads = new AbortController()
     for (const portfolio of portfolios.value) {
       portfolio.loading = false
-      portfolio.paging = false
+    }
+  }
+
+  function resetQuery() {
+    cancelReads()
+    for (const portfolio of portfolios.value) {
+      portfolio.records = []
+      portfolio.loaded = false
+      portfolio.error = ''
+      portfolio.refreshedAt = 0
+      portfolio.notional = undefined
+      portfolio.valuedAt = undefined
+      if (visit) void read(portfolio)
     }
   }
 
   function search() {
-    cancelReads()
     symbolFilter.value = symbolInput.value.trim()
-    pinnedAt.value = undefined
-    for (const portfolio of portfolios.value) {
-      portfolio.records = []
-      portfolio.nextPage = undefined
-      portfolio.loaded = false
-      portfolio.error = ''
-      portfolio.pagingError = ''
-      portfolio.refreshedAt = 0
-      void read(portfolio)
-    }
+    resetQuery()
   }
 
-  function selectStatus(status: ObservedPositionStatus | '') {
-    if (positionStatus.value === status) return
-    positionStatus.value = status
-    search()
+  function applyObservation(portfolio: PortfolioResult, status: ObservationStatus | undefined) {
+    portfolio.observation = status
+    const amounts = portfolio.notional
+    const valuationDue = amounts && amounts.valued + amounts.missing > 0 && Date.now() - (portfolio.valuedAt ?? 0) >= 15_000
+    if ((status?.lastSuccessAt && status.lastSuccessAt !== portfolio.refreshedAt) || valuationDue) void read(portfolio)
   }
 
-  function loadMore(selected = '', scrolled = true) {
-    const next = portfolios.value.filter(p => p.nextPage && (!selected || p.id === selected))
-    if (!visit || loading.value || !next.length) return
-    // Keep the snapshot in place once the user scrolls through it.
-    if (scrolled) pinnedAt.value ??= Date.now()
-    const failed = next.filter(portfolio => portfolio.pagingError)
-    for (const portfolio of failed.length ? failed : next) void read(portfolio, true)
-  }
+  if (heldAssets) watch(heldAssets, resetQuery)
 
   function start() {
     if (visit || !entries.length) return
     const controller = new AbortController()
     visit = controller
+    for (const portfolio of portfolios.value) void read(portfolio)
     const groups: PortfolioResult[][] = []
     for (let i = 0; i < portfolios.value.length; i += 100) {
       groups.push(portfolios.value.slice(i, i + 100))
     }
-    if (!pinned.value) for (const portfolio of portfolios.value) void read(portfolio)
     const ids = entries.map(({ id }) => id)
+    const wallets = ids.filter(hyperliquidAddress)
+    const allSources = ids.some(id => !isBinancePortfolioId(id))
     let lastPnlVersion: string | undefined
     let readingPnl = false
 
     async function refreshPositionPnl() {
       const revision = manualRevision
-      const version = [revision, ...portfolios.value.map(p => p.observation?.lastPositionChangeAt ?? 0)].join(',')
+      const version = [revision, ...portfolios.value.map(p => p.observation?.lastPositionChangeAt ?? 0),
+        wallets.length ? Math.floor(Date.now() / 60_000) : 0].join(',')
       if (readingPnl || version === lastPnlVersion) return
       readingPnl = true
       try {
@@ -164,18 +159,43 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
     }
     reloadPositionPnl = refreshPositionPnl
 
+    let sequence = 0
+    const applied = new Map<string, number>()
+    async function refreshGroup(group: PortfolioResult[]) {
+      const request = ++sequence
+      const statuses = await fetchObservationStatus(group.map(p => p.id), controller.signal, allSources)
+      if (controller.signal.aborted) return
+      const byId = new Map(statuses.map(status => [status.portfolioId, status]))
+      for (const portfolio of group) {
+        if ((applied.get(portfolio.id) ?? 0) > request) continue
+        applied.set(portfolio.id, request)
+        applyObservation(portfolio, byId.get(portfolio.id))
+      }
+    }
+
+    const liveChanges = new Set<string>()
+    let refreshingLive = false
+    async function refreshLive() {
+      if (controller.signal.aborted || refreshingLive || !liveChanges.size) return
+      refreshingLive = true
+      const group = portfolios.value.filter(portfolio => liveChanges.has(portfolio.id))
+      liveChanges.clear()
+      try { await refreshGroup(group) } catch { /* The periodic refresh can retry this read. */ }
+      finally {
+        refreshingLive = false
+        if (liveChanges.size) void refreshLive()
+      }
+    }
+    if (wallets.length && typeof EventSource !== 'undefined') {
+      stopHyperliquidUpdates = subscribeHyperliquidUpdates(wallets, changed => {
+        for (const id of changed) liveChanges.add(id)
+        void refreshLive()
+      })
+    }
+
     async function refreshStatus() {
       if (controller.signal.aborted) return
-      const results = await Promise.allSettled(groups.map(async group => {
-        const statuses = await fetchObservationStatus(group.map(p => p.id), controller.signal)
-        if (controller.signal.aborted) return
-        const byId = new Map(statuses.map(status => [status.portfolioId, status]))
-        for (const portfolio of group) {
-          const status = byId.get(portfolio.id)
-          portfolio.observation = status
-          if (!pinned.value && status?.lastSuccessAt && status.lastSuccessAt !== portfolio.refreshedAt) void read(portfolio)
-        }
-      }))
+      const results = await Promise.allSettled(groups.map(refreshGroup))
       if (!controller.signal.aborted) {
         const failed = results.find(result => result.status === 'rejected')
         statusError.value = failed ? errorMessage(failed.reason) : ''
@@ -189,6 +209,8 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
   function stop() {
     visit?.abort()
     visit = undefined
+    stopHyperliquidUpdates?.()
+    stopHyperliquidUpdates = undefined
     reloadPositionPnl = undefined
     window.clearTimeout(timer)
     cancelReads()
@@ -196,6 +218,6 @@ export function usePortfolioHistory(entries: LeadPortfolio[]) {
     for (const portfolio of portfolios.value) portfolio.observation = undefined
   }
 
-  return { symbolInput, symbolFilter, positionStatus, portfolios, statusError, positionPnl, positionPnlError, paging, loading,
-    pinned, positionGroups, updatedAtById, search, selectStatus, loadMore, start, stop, updateManualPosition, portfolioName }
+  return { symbolInput, symbolFilter, portfolios, statusError, positionPnl, positionPnlError,
+    loading, positionGroups, updatedAtById, search, start, stop, updateManualPosition }
 }

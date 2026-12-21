@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { CaretBottom, CaretTop, Lock, Refresh, Sort, Wallet } from '@element-plus/icons-vue'
-import { getPositionSources, type getSpotAccount, type FuturesAccount, type FuturesSession, type Position, type PositionAttribution } from '../futures'
+import { binancePerpetual } from '../../shared/lead-portfolios.js'
+import { getPositionSources, isUsdtFuturesSymbol, type getSpotAccount, type FuturesAccount, type FuturesSession,
+  type Position, type PositionAttribution } from '../futures'
 import { formatReturnRate, marginReturn } from '../pnl'
 import type { LeadPortfolio } from '../portfolios'
 import { estimateFunding, formatFundingCountdown, isLongPosition, markPosition } from '../position-funding'
@@ -10,7 +12,7 @@ import { formatAmount, formatFee, formatMarketPrice, formatNumber, formatTradeTi
 import { usePositionDetails } from '../usePositionDetails'
 import FuturesPositionHistory from './FuturesPositionHistory.vue'
 import PositionCloseDialog from './PositionCloseDialog.vue'
-import TradeSource from './TradeSource.vue'
+import PositionComparisonDialog from './PositionComparisonDialog.vue'
 
 type PnlColumn = 'unrealized' | 'realized'
 const pnlColumns: { key: PnlColumn; label: string; title?: string }[] = [
@@ -22,7 +24,7 @@ const props = defineProps<{
   market: 'spot' | 'futures'
   session: FuturesSession | null
   token: string
-  entries: LeadPortfolio[]
+  monitorEntries: LeadPortfolio[]
   account?: FuturesAccount
   spotAccount?: Awaited<ReturnType<typeof getSpotAccount>>
   loading: boolean
@@ -30,14 +32,19 @@ const props = defineProps<{
   fetchedAt: number
   live?: boolean
   fundingRevision?: number
+  orderSymbol?: string
 }>()
-const emit = defineEmits<{ refresh: [] }>()
+const emit = defineEmits<{ refresh: []; selectContract: [symbol: string] }>()
 const tab = ref<'positions' | 'balances' | 'history'>(props.market === 'futures' ? 'positions' : 'balances')
 const pnlSortColumn = ref<PnlColumn>('unrealized')
 const pnlSortDirection = ref<'ascending' | 'descending'>('descending')
 const pnlSortIcon = computed(() => pnlSortDirection.value === 'ascending' ? CaretTop : CaretBottom)
 const selectedPosition = shallowRef<Position | null>(null)
-watch([() => props.session, () => props.token, () => props.market], () => { selectedPosition.value = null }, { flush: 'sync' })
+const comparisonSymbol = ref('')
+watch([() => props.session, () => props.token, () => props.market], () => {
+  selectedPosition.value = null
+  comparisonSymbol.value = ''
+}, { flush: 'sync' })
 const historyRevision = ref(0)
 const proof = ref<PositionAttribution[]>([])
 const sourceError = ref('')
@@ -90,7 +97,7 @@ const positions = computed(() => {
     const funding = details?.funding
     const marked = markPosition(position, details?.liveMarkPrice)
     const roi = marginReturn(marked.unrealizedPnl, marked.positionMargin)
-    return { ...position, marked, roi, origin: matches ? origin : undefined, realizedPnl,
+    return { ...position, marked, roi, direction: isLongPosition(position) ? '多' : '空', realizedPnl,
       realizedPnlTitle: realizedPnlDetails(partialClose, settledFunding), leverage: details?.leverage, funding,
       fundingPayment: funding ? estimateFunding(position, funding) : null }
   })
@@ -112,11 +119,14 @@ const sortedPositions = computed(() => {
   })
   return rows.map(({ position }) => position)
 })
-
 function sortPnl(column: PnlColumn) {
   pnlSortDirection.value = pnlSortColumn.value === column && pnlSortDirection.value === 'descending'
     ? 'ascending' : 'descending'
   pnlSortColumn.value = column
+}
+function formatPositionPrice(value: string) {
+  const price = Number(value)
+  return price > 1 ? formatAmount(price) : formatNumber(price)
 }
 function signedMarketAmount(amount: string) {
   return (Number(amount) > 0 ? '+' : '') + formatMarketPrice(amount)
@@ -129,9 +139,6 @@ function realizedPnlDetails(partialClose: PositionAttribution['partialClose'], f
   const amounts = funding.amounts.map(({ asset, amount }) => `${signedMarketAmount(amount)} ${asset}`).join('，')
   return `${close}\n已结算资金费 ${amounts || '暂无结算'}（${fundingScopes[funding.scope]}）\n`
     + `${formatTradeTime(funding.since)} 至 ${formatTradeTime(funding.through)}（UTC+8）`
-}
-function directionLabel(position: Position) {
-  return isLongPosition(position) ? '多仓' : '空仓'
 }
 function fundingPaymentLabel(amount: number) {
   const absolute = Math.abs(amount)
@@ -177,8 +184,7 @@ function refresh() {
           <thead>
             <tr>
               <th>合约</th>
-              <th>持仓来源</th>
-              <th>持仓方向</th>
+              <th class="numeric" title="按当前标记价格计算的仓位初始保证金">保证金</th>
               <th class="numeric">数量</th>
               <th class="numeric">开仓均价</th>
               <th class="numeric">标记价格</th>
@@ -198,19 +204,30 @@ function refresh() {
             <tr
               v-for="position in sortedPositions"
               :key="position.symbol + position.positionSide"
+              :class="{ 'selected-contract': orderSymbol === position.symbol }"
             >
               <td>
-                <strong>{{ position.symbol }}</strong>
+                <button v-if="market === 'futures' && isUsdtFuturesSymbol(position.symbol)" type="button"
+                  class="text-button position-symbol" :aria-label="'选择 ' + position.symbol + ' 手动交易'"
+                  :aria-current="orderSymbol === position.symbol ? 'true' : undefined"
+                  title="切换手动交易标的" @click="emit('selectContract', position.symbol)">{{ position.symbol }}</button>
+                <strong v-else>{{ position.symbol }}</strong>
                 <span v-if="position.leverage" class="position-leverage" title="当前杠杆倍数">{{ ' · ' + position.leverage + 'X' }}</span>
+                <span class="position-direction">{{ ' · ' + position.direction }}</span>
+                <button v-if="market === 'futures' && binancePerpetual(position.symbol)" type="button"
+                  class="text-button comparison-link" aria-haspopup="dialog"
+                  :aria-label="'同标的持仓 ' + position.symbol + ' ' + position.direction + '仓'"
+                  @click="comparisonSymbol = position.symbol">同标的持仓</button>
               </td>
-              <td>
-                <span v-if="sourceLoading" class="source-loading">正在核对…</span>
-                <TradeSource v-else :sources="position.origin?.sources ?? []" :complete="position.origin?.complete ?? false" :entries="entries" />
+              <td class="numeric">
+                <template v-if="Number.isFinite(position.marked.positionMargin)">
+                  {{ formatAmount(position.marked.positionMargin) }} <small>{{ position.marginAsset }}</small>
+                </template>
+                <template v-else>—</template>
               </td>
-              <td>{{ directionLabel(position) }}</td>
               <td class="numeric">{{ formatNumber(Math.abs(Number(position.quantity))) }}</td>
-              <td class="numeric">{{ formatNumber(Number(position.entryPrice)) }}</td>
-              <td class="numeric">{{ formatNumber(Number(position.marked.markPrice)) }}</td>
+              <td class="numeric">{{ formatPositionPrice(position.entryPrice) }}</td>
+              <td class="numeric">{{ formatPositionPrice(position.marked.markPrice) }}</td>
               <td
                 class="numeric pnl-cell"
                 :class="{
@@ -252,7 +269,7 @@ function refresh() {
                 <span v-else title="暂无资金费数据" class="source-loading">—</span>
               </td>
               <td class="position-action">
-                <button type="button" class="btn small" :aria-label="'平仓 ' + position.symbol + ' ' + directionLabel(position)"
+                <button type="button" class="btn small" :aria-label="'平仓 ' + position.symbol + ' ' + position.direction + '仓'"
                   :disabled="loading || !token" @click="selectedPosition = position">平仓</button>
               </td>
             </tr>
@@ -306,6 +323,8 @@ function refresh() {
       </div>
       <PositionCloseDialog v-if="market === 'futures'" :key="session.environment + ':' + session.id"
         :session="session" :token="token" :position="selectedPosition" @close="selectedPosition = null" @refresh="refresh" />
+      <PositionComparisonDialog v-if="comparisonSymbol" :key="comparisonSymbol" :symbol="comparisonSymbol"
+        :entries="monitorEntries" :token="token" @close="comparisonSymbol = ''" />
     </template>
   </section>
 </template>
@@ -328,15 +347,29 @@ function refresh() {
 .position-sort:hover,
 .position-sort-heading[aria-sort] .position-sort { color: var(--green); }
 .position-sort:focus-visible { outline-offset: -3px; }
+.position-symbol { font-size: inherit; font-weight: 700; }
+.selected-contract,
+.selected-contract:hover { background: #eef6f1; }
+.selected-contract > td:first-child { box-shadow: inset 2px 0 var(--green); }
 .source-loading { font-size: 12px; color: var(--muted); }
+.comparison-link { display: block; margin-top: 3px; font-size: 12px; white-space: nowrap; }
 .position-amount-detail { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; font-weight: 500; }
-.position-leverage { color: var(--muted); font-weight: 600; }
+.position-leverage,
+.position-direction { color: var(--muted); font-weight: 600; }
 .funding-payment { margin-inline-start: 5px; font-weight: 650; }
 .funding-countdown { display: block; margin-top: 3px; color: var(--muted); font-size: 11px; }
 .position-action { text-align: right; }
+@container futures-desk (min-width: 1480px) {
+  .position-table :is(th, td) { padding-inline: 11px; }
+  .position-table :is(th, td):first-child { padding-inline-start: 18px; }
+  .position-table :is(th, td):last-child { padding-inline-end: 18px; }
+  .position-table .position-sort-heading { padding-inline: 0; }
+  .position-sort { padding-inline: 11px; }
+}
 @media (max-width: 760px) {
   .position-action { position: sticky; right: 0; box-shadow: -1px 0 var(--line); }
   td.position-action { background: #fff; }
+  .selected-contract > td.position-action { background: #eef6f1; }
 }
 .table-scroll .notice { margin-inline: 16px; }
 </style>

@@ -9,8 +9,17 @@ import { createMonitorSamplerStore, createMonitorWatchlists } from '../server/mo
 import { createCopySignals } from '../server/copy-signals.js'
 import { createCloseMailStore } from '../server/close-mail-store.js'
 import { createFundingAnomalyStore } from '../server/funding-anomaly-store.js'
+import { createFundingLatencyStore } from '../server/funding-latency-store.js'
+import { createFundingSimulationStore } from '../server/funding-simulation-store.js'
+import { createFundingLiveStore } from '../server/funding-live-store.js'
+import { createFundingPnlStore } from '../server/funding-pnl-store.js'
 import { createMarketWatchlist } from '../server/market-watchlist.js'
+import { createAlphaSignalStore } from '../server/alpha-signal-store.js'
 import { createOkxLeadStore } from '../server/okx-lead-store.js'
+import { createHyperliquidMailStore, migrateHyperliquidReductionMail } from '../server/hyperliquid-mail-store.js'
+import { createHyperliquidStore } from '../server/hyperliquid-store.js'
+import { createHyperliquidWalletStore } from '../server/hyperliquid-wallet-store.js'
+import { createPaperCopyStore } from '../server/paper-copy-store.js'
 
 export function createLocalOrderDb(filename) {
   const database = new DatabaseSync(filename)
@@ -18,9 +27,36 @@ export function createLocalOrderDb(filename) {
   database.exec('PRAGMA secure_delete = ON')
   const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8')
   let removedVault = false
+  let observedPositions
   database.exec('BEGIN IMMEDIATE')
   try {
     database.exec(schema)
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('funding_market_settlements') WHERE name='funding_mark_price'").get()) {
+      database.exec('ALTER TABLE funding_market_settlements ADD COLUMN funding_mark_price TEXT')
+    }
+    for (const column of ['poll_sent_at', 'poll_received_at', 'previous_miss_at']) {
+      if (!database.prepare("SELECT 1 FROM pragma_table_info('funding_market_settlements') WHERE name=?").get(column)) {
+        database.exec(`ALTER TABLE funding_market_settlements ADD COLUMN ${column} INTEGER`)
+      }
+    }
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('funding_latency') WHERE name='income_at'").get()) {
+      database.exec('ALTER TABLE funding_latency ADD COLUMN income_at INTEGER')
+      database.exec('UPDATE funding_latency SET income_at=transaction_at WHERE received_at IS NULL')
+    }
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('monitor_watchlists') WHERE name='portfolio_names'").get()) {
+      database.exec("ALTER TABLE monitor_watchlists ADD COLUMN portfolio_names TEXT NOT NULL DEFAULT '{}'")
+    }
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('hyperliquid_monitor_status') WHERE name='revision'").get()) {
+      database.exec('ALTER TABLE hyperliquid_monitor_status ADD COLUMN revision INTEGER NOT NULL DEFAULT 0')
+    }
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('hyperliquid_mail_events') WHERE name='suppressed_at'").get()) {
+      database.exec('ALTER TABLE hyperliquid_mail_events ADD COLUMN suppressed_at INTEGER')
+    }
+    if (!database.prepare("SELECT 1 FROM pragma_table_info('hyperliquid_mail_sources') WHERE name='short_since'").get()) {
+      database.exec('ALTER TABLE hyperliquid_mail_sources ADD COLUMN short_since INTEGER NOT NULL DEFAULT 0')
+      database.prepare('UPDATE hyperliquid_mail_sources SET short_since=?').run(Date.now())
+    }
+    migrateHyperliquidReductionMail(database, Date.now())
     if (!database.prepare("SELECT 1 FROM pragma_table_info('observed_trades') WHERE name='observed_at'").get()) {
       database.exec('ALTER TABLE observed_trades ADD COLUMN observed_at INTEGER')
     }
@@ -51,6 +87,8 @@ export function createLocalOrderDb(filename) {
         DROP TABLE bound_accounts;`)
       removedVault = true
     }
+    observedPositions = createObservedPositions(database)
+    observedPositions.backfillSnapshots()
     database.exec('COMMIT')
   } catch (error) {
     database.exec('ROLLBACK')
@@ -63,6 +101,10 @@ export function createLocalOrderDb(filename) {
   const insert = database.prepare(
     'INSERT INTO order_requests (environment, market, user_id, client_order_id) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING',
   )
+  const hasOrder = database.prepare('SELECT 1 FROM order_requests WHERE environment = ? AND market = ? AND user_id = ? AND client_order_id = ?')
+  const hyperliquidNonce = database.prepare(`INSERT INTO hyperliquid_trade_nonces (network, signer, nonce) VALUES (?, ?, ?)
+    ON CONFLICT (network, signer) DO UPDATE SET nonce = max(excluded.nonce, hyperliquid_trade_nonces.nonce + 1)
+    RETURNING nonce`)
   const requestScope = `FROM order_requests r
     LEFT JOIN platform_orders p ON p.environment=r.environment AND p.market=r.market AND p.user_id=r.user_id AND p.client_id=r.client_order_id
     LEFT JOIN copy_executions c ON r.market='futures' AND c.environment=r.environment AND c.user_id=r.user_id AND c.client_id=r.client_order_id
@@ -80,20 +122,43 @@ export function createLocalOrderDb(filename) {
     owner = excluded.owner, expires_at = excluded.expires_at WHERE expires_at <= ?`)
   const releaseSymbol = database.prepare('DELETE FROM futures_symbol_leases WHERE environment = ? AND user_id = ? AND symbol = ? AND owner = ?')
   const platform = createPlatformStore(database)
+  const fundingPnl = createFundingPnlStore(database)
   const accounts = createBoundAccounts(database)
+  const hyperliquidMail = createHyperliquidMailStore(database)
+  hyperliquidMail.applyModes(Date.now())
+  const paperCopy = createPaperCopyStore(database)
+  const copySignals = createCopySignals(database)
+  const copy = createCopyStore(database)
+  const hyperliquidCopyLeaders = () => ['hyperliquid:mainnet', 'hyperliquid:testnet']
+    .flatMap(network => copy.monitoredPortfolios(network).map(row => row.id))
   return {
     accounts,
-    copy: createCopyStore(database),
-    closeMail: createCloseMailStore(database),
+    copy,
+    closeMail: createCloseMailStore(database, observedPositions),
     fundingAnomalies: createFundingAnomalyStore(database),
-    copySignals: createCopySignals(database),
+    alphaSignals: createAlphaSignalStore(database),
+    fundingLatency: createFundingLatencyStore(database),
+    fundingSimulations: createFundingSimulationStore(database, fundingPnl),
+    fundingLive: createFundingLiveStore(database, fundingPnl),
+    copySignals,
     monitorSampler: createMonitorSamplerStore(database),
-    monitorWatchlists: createMonitorWatchlists(database),
-    okxLeads: createOkxLeadStore(database),
+    monitorWatchlists: createMonitorWatchlists(database, hyperliquidMail.applyModes, paperCopy.updateWatchlist, hyperliquidCopyLeaders),
+    okxLeads: createOkxLeadStore(database, paperCopy.record),
+    hyperliquidMail,
+    hyperliquid: createHyperliquidStore(database, hyperliquidMail.enqueue, paperCopy.record, copySignals.recordHyperliquid),
+    hyperliquidWallets: createHyperliquidWalletStore(database),
+    hyperliquidCopyLeaders,
     marketWatchlist: createMarketWatchlist(database),
-    observedTrades: createObservedTrades(database),
-    observedPositions: createObservedPositions(database),
+    observedTrades: createObservedTrades(database, observedPositions.refreshSnapshot, paperCopy.record, observedPositions.paperCopyEvents),
+    observedPositions,
+    paperCopy,
     platform,
+    nextHyperliquidNonce(network, signer, timestamp) {
+      return hyperliquidNonce.get(network, signer, timestamp).nonce
+    },
+    hasOrderReservation(environment, market, userId, clientOrderId) {
+      return Boolean(hasOrder.get(environment, market, userId, clientOrderId))
+    },
     reserve(environment, market, userId, clientOrderId, intent) {
       if (!intent) return insert.run(environment, market, userId, clientOrderId).changes === 1
       database.exec('BEGIN IMMEDIATE')
@@ -140,6 +205,6 @@ export function createLocalOrderDb(filename) {
     releaseFuturesSymbol(environment, userId, symbol, owner) {
       releaseSymbol.run(environment, userId, symbol, owner)
     },
-    close() { accounts.clear(); database.close() },
+    close() { fundingPnl.flush(); accounts.clear(); database.close() },
   }
 }

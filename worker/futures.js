@@ -7,12 +7,13 @@ import { isAppLeverage } from '../shared/leverage.js'
 import { publicSymbolLeverage, symbolLeverageInfo } from './futures-leverage.js'
 import { lookupPlatformOrder, submitPlatformOrder } from './platform-orders.js'
 import { fundedOpeningNotional, getFuturesEquity } from './futures-equity.js'
-import { decimal, scale, sizeMarketOrder, symbolRules, units } from './futures-sizing.js'
+import { decimal, makerPrice, scale, sizeMarketOrder, symbolRules, units } from './futures-sizing.js'
 import { closePosition, requireFuturesSymbol } from './futures-close.js'
 
 export const futuresBase = 'https://fapi.binance.com'
 const positionSides = ['BOTH', 'LONG', 'SHORT']
-const orderFields = new Set(['environment', 'symbol', 'side', 'positionSide', 'type', 'quantity', 'price', 'reduceOnly', 'leverage', 'clientOrderId'])
+const orderFields = new Set(['environment', 'symbol', 'side', 'positionSide', 'type', 'quantity', 'price', 'postOnly',
+  'reduceOnly', 'leverage', 'clientOrderId'])
 
 async function quote(env, base, searchParams, environment) {
   const symbol = requireSymbol(searchParams.get('symbol'))
@@ -96,19 +97,24 @@ async function previewOrderSize(env, base, user, query, environment) {
   const symbol = requireSymbol(query.get('symbol'))
   const mode = query.get('mode')
   const amount = query.get('amount')
-  const price = query.get('price')
+  const requestedPrice = query.get('price')
+  const postOnly = query.get('postOnly')
   const type = query.get('type')
   const leverage = Number(query.get('leverage'))
   const side = query.get('side')
   const positionSide = query.get('positionSide')
-  const order = side === null && positionSide === null ? null : { symbol, side, positionSide, price }
+  const hasDirection = side !== null || positionSide !== null
   if (query.get('environment') !== environment) throw new ApiError(409, 'ENVIRONMENT_CHANGED', '请刷新当前交易环境。')
   if (!['margin', 'equityPercent'].includes(mode) || !isPositiveDecimal(amount)
-    || !['MARKET', 'LIMIT'].includes(type) || !isAppLeverage(leverage) || !isPositiveDecimal(price)
+    || !['MARKET', 'LIMIT'].includes(type) || !isAppLeverage(leverage)
     || (mode === 'equityPercent' && Number(amount) > 100)
-    || (order && (!['BUY', 'SELL'].includes(side) || !positionSides.includes(positionSide)))) {
+    || (hasDirection && (!['BUY', 'SELL'].includes(side) || !positionSides.includes(positionSide)))
+    || (postOnly === null ? !isPositiveDecimal(requestedPrice)
+      : postOnly !== 'true' || type !== 'LIMIT' || !hasDirection || requestedPrice !== null)) {
     throw new ApiError(400, 'INVALID_ORDER_SIZE', '请检查保证金、比例、杠杆和参考价格。')
   }
+  const price = postOnly ? await makerPrice(env, base, symbol, side) : requestedPrice
+  const order = hasDirection ? { symbol, side, positionSide, price } : null
   const [rules, { notional, equity }] = await Promise.all([
     symbolRules(env, base, symbol, type),
     fundedOpeningNotional(env, base, user, mode, amount, leverage, order),
@@ -117,14 +123,15 @@ async function previewOrderSize(env, base, user, query, environment) {
   if (size * units(price) < rules.minNotional * scale) {
     throw new ApiError(400, 'MIN_NOTIONAL', '按当前设置计算的订单价值低于合约最低下单金额。')
   }
-  return { symbol, environment, quantity: decimal(size), margin: decimal(notional / BigInt(leverage)), equity }
+  return { symbol, environment, quantity: decimal(size), margin: decimal(notional / BigInt(leverage)), equity,
+    ...(postOnly && { price }) }
 }
 
 function orderParams(input, environment) {
   if (input.environment !== environment) {
     throw new ApiError(409, 'ENVIRONMENT_CHANGED', '交易环境已变更，请刷新页面并重新确认订单。')
   }
-  const { symbol, side, positionSide, type, quantity, price, reduceOnly, leverage, clientOrderId } = input
+  const { symbol, side, positionSide, type, quantity, price, postOnly, reduceOnly, leverage, clientOrderId } = input
   requireSymbol(symbol)
   if (!isClientOrderId(clientOrderId) || !['BUY', 'SELL'].includes(side) || !positionSides.includes(positionSide)
     || !['MARKET', 'LIMIT'].includes(type) || !isPositiveDecimal(quantity)
@@ -133,6 +140,9 @@ function orderParams(input, environment) {
   }
   if (type === 'LIMIT' ? !isPositiveDecimal(price) : price !== undefined) {
     throw new ApiError(400, 'INVALID_PRICE', '限价单需要正数价格，市价单请留空价格。')
+  }
+  if (postOnly !== undefined && (typeof postOnly !== 'boolean' || (postOnly && type !== 'LIMIT'))) {
+    throw new ApiError(400, 'INVALID_POST_ONLY', '只做 Maker 适用于限价单。')
   }
   if (reduceOnly !== undefined && (typeof reduceOnly !== 'boolean' || (reduceOnly && positionSide !== 'BOTH'))) {
     throw new ApiError(400, 'INVALID_REDUCE_ONLY', '仅减仓参数仅适用于单向持仓。')
@@ -144,9 +154,27 @@ function orderParams(input, environment) {
     }
   }
   const params = { symbol, side, positionSide, type, quantity, newClientOrderId: clientOrderId, newOrderRespType: 'RESULT' }
-  if (type === 'LIMIT') Object.assign(params, { price, timeInForce: 'GTC' })
+  if (type === 'LIMIT') Object.assign(params, { price, timeInForce: postOnly ? 'GTX' : 'GTC' })
   if (reduceOnly) params.reduceOnly = 'true'
   return params
+}
+
+async function cancelLimitOrder(request, env, base, user, environment) {
+  const input = await readOrderJson(request)
+  if (input.environment !== environment)
+    throw new ApiError(409, 'ENVIRONMENT_CHANGED', '交易环境已变更，请重新核对订单。')
+  const symbol = requireFuturesSymbol(input.symbol)
+  const clientOrderId = input.clientOrderId
+  if (!isClientOrderId(clientOrderId)) throw new ApiError(400, 'INVALID_ORDER_ID', '客户订单号无效。')
+  const tracked = env.orderStore?.platform?.latest({ environment, userId: user.id, market: 'futures', clientOrderId })
+  if (!tracked?.orderId || tracked.symbol !== symbol || tracked.type !== 'LIMIT') {
+    throw new ApiError(409, 'LIMIT_ORDER_NOT_FOUND', '请先确认这笔工作台限价单的状态，再撤单。')
+  }
+  const data = await binanceRequest(env, base, '/fapi/v1/order', {
+    method: 'DELETE', credentials: user, order: true, params: { symbol, orderId: tracked.orderId },
+  })
+  if (data.orderId !== tracked.orderId) throw invalidData()
+  return lookupPlatformOrder(env, environment, user.id, 'futures', user.apiKey, data, { symbol, origClientOrderId: clientOrderId })
 }
 
 async function route(request, env) {
@@ -161,7 +189,7 @@ async function route(request, env) {
     '/api/futures/position-mode': ['GET'], '/api/futures/order-size': ['GET'],
     '/api/futures/close-position': ['GET', 'POST'],
     '/api/futures/leverage': ['GET'], '/api/futures/leverage-limit': ['GET'],
-    '/api/futures/orders': ['GET', 'POST'],
+    '/api/futures/orders': ['GET', 'POST'], '/api/futures/cancel-order': ['POST'],
   }[pathname]
   if (!methods) throw new ApiError(404, 'NOT_FOUND', '接口不存在。')
   if (!methods.includes(request.method)) {
@@ -179,6 +207,7 @@ async function route(request, env) {
     return jsonResponse({ id: user.id, name: user.name, environment, ...(user.uid && { uid: user.uid }), ...(user.markets && { markets: user.markets }) })
   }
   if (!user.apiKey || !user.apiSecret) throw new ApiError(503, 'FUTURES_NOT_CONFIGURED', '此账户尚未配置合约密钥。')
+  if (pathname === '/api/futures/cancel-order') return jsonResponse(await cancelLimitOrder(request, env, base, user, environment))
   if (pathname === '/api/futures/close-position') return closePosition(request, env, base, user, environment)
   if (pathname === '/api/futures/account') return jsonResponse(await account(env, base, user, environment))
   if (pathname === '/api/futures/position-details') return jsonResponse(await positionDetails(env, base, user, searchParams, environment))

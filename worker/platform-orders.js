@@ -1,6 +1,6 @@
 import { ApiError, orderResult, reserveOrder, unknownOrder } from './trading.js'
 
-// Only the manual ticket paths create these intents. The copy engine has its
+// Manual tickets and confirmed funding plans create these intents. The copy engine has its
 // own execution journal, and arbitrary account order lookups cannot create one.
 export async function submitPlatformOrder(env, environment, userId, market, apiKey, params, send) {
   const id = params.newClientOrderId
@@ -17,7 +17,10 @@ export async function submitPlatformOrder(env, environment, userId, market, apiK
       && (['-4111', '-4116'].includes(error.code) || /duplicat/i.test(error.message))) throw unknownOrder()
     const definite = error.definite || (error instanceof ApiError && error.status >= 400 && error.status < 500
       && /^-\d+$/.test(error.code))
-    if (definite) env.orderStore.platform?.reject(environment, userId, market, id, apiKey)
+    if (definite) {
+      error.definite = true
+      env.orderStore.platform?.reject(environment, userId, market, id, apiKey)
+    }
     throw error
   }
   const receipt = orderResult(data, params.symbol, id, params)

@@ -1,6 +1,7 @@
 import { futuresBase } from '../worker/futures.js'
 import { getTradingPerpetuals } from '../worker/futures-sizing.js'
 import { binanceRequest, invalidData, isDecimal, isPositiveDecimal, jsonResponse } from '../worker/trading.js'
+import { createFundingVenues } from './funding-venues.js'
 
 const streamUrl = 'wss://fstream.binance.com/market/ws/!markPrice@arr@1s'
 const refreshMs = 5_000
@@ -31,11 +32,15 @@ function retryDelay(errors, failures, now) {
   }))
 }
 
-export function createFundingMonitor({ fetchBinance, openMarkStream }, anomalies) {
+export function createFundingMonitor(context, anomalies) {
+  const { fetchBinance, openMarkStream } = context
+  const exchangeNow = context.clocks?.binance.now ?? Date.now
+  const venues = createFundingVenues(context, anomalies, queuePublish)
   const lifetime = new AbortController()
   const env = { fetchBinance: (url, init) => fetchBinance(url, { ...init,
     signal: AbortSignal.any([lifetime.signal, init.signal]) }) }
   const quotes = new Map()
+  const dueTimes = new Map()
   const subscribers = new Map()
   const encoder = new TextEncoder()
   const read = path => binanceRequest(env, futuresBase, path)
@@ -61,11 +66,12 @@ export function createFundingMonitor({ fetchBinance, openMarkStream }, anomalies
     return !!socket && lastStreamAt > 0 && now - lastStreamAt < refreshMs
   }
 
-  function snapshot(now = Date.now(), symbols) {
+  function binanceSnapshot(now, symbols) {
     if (!markets) return
     const rows = []
     let updatedAt = 0
-    let oldest = now
+    const at = exchangeNow()
+    let oldest = at
     for (const symbol of markets) {
       if (symbols && !symbols.has(symbol)) continue
       const quote = quotes.get(symbol)
@@ -79,7 +85,26 @@ export function createFundingMonitor({ fetchBinance, openMarkStream }, anomalies
     if (!rows.length) return
     const live = streamFresh(now)
     return { rows, updatedAt, source: live ? 'websocket' : 'rest',
-      stale: metadataFailed || now - oldest >= staleMs || (!live && now - lastFallbackAt >= staleMs) }
+      stale: metadataFailed || at - oldest >= staleMs || (!live && now - lastFallbackAt >= staleMs) }
+  }
+
+  function snapshot(now = Date.now(), symbols) {
+    const binance = binanceSnapshot(now, symbols)
+    // Symbol-scoped subscriptions power Binance position valuation.
+    if (symbols || !Object.keys(venues).length) return binance
+    const rows = (binance?.rows ?? []).map(row => ({ ...row, platform: 'binance' }))
+    const feeds = { binance: { updatedAt: binance?.updatedAt ?? 0, source: binance?.source ?? null,
+      stale: binance?.stale ?? true, count: rows.length } }
+    for (const [platform, venue] of Object.entries(venues)) {
+      const { rows: extra, ...status } = venue.snapshot(now)
+      feeds[platform] = { ...status, count: extra.length }
+      rows.push(...extra)
+    }
+    if (!rows.length) return
+    const available = Object.values(feeds).filter(feed => feed.count)
+    return { rows, feeds, clocks: context.clocks?.status(), updatedAt: Math.max(...available.map(feed => feed.updatedAt)),
+      source: available.some(feed => feed.source === 'websocket') ? 'websocket' : 'rest',
+      stale: available.every(feed => feed.stale) }
   }
 
   function payload(symbols) {
@@ -111,23 +136,32 @@ export function createFundingMonitor({ fetchBinance, openMarkStream }, anomalies
   function merge(quote) {
     if (!quote || (markets && !markets.has(quote.symbol)) || (quotes.get(quote.symbol)?.time ?? 0) > quote.time) return
     quotes.set(quote.symbol, quote)
+    // Keep the announced deadline after the public stream rolls to its next cycle.
+    if (quote.nextFundingTime - quote.time <= 120_000) dueTimes.set(quote.symbol, quote.nextFundingTime)
+    else if (dueTimes.get(quote.symbol) > quote.time) dueTimes.delete(quote.symbol)
     return true
   }
 
+  function settlementTime(symbol, transactionAt) {
+    const due = dueTimes.get(symbol)
+    return due && transactionAt >= due - 1_000 && transactionAt < due + 60_000 ? due : null
+  }
+
   function receive(event) {
+    const now = Date.now()
+    const at = exchangeNow()
     if (typeof event.data !== 'string' || event.data.length > 2_000_000) return
     let batch
     try { batch = JSON.parse(event.data) } catch { return }
     if (!Array.isArray(batch)) return
-    const now = Date.now()
     let received = false
     for (const mark of batch) {
       if (mark?.e !== 'markPriceUpdate' || (mark.st != null && Number(mark.st) !== 1)
-        || mark.E > now + 10_000 || now - mark.E >= staleMs) continue
+        || mark.E > at + 10_000 || at - mark.E >= staleMs) continue
       const quote = fundingQuote(mark.s, mark.r, mark.p, mark.T, mark.E)
       if (merge(quote)) {
         received = true
-        if (!metadataFailed && intervals) anomalies?.observeQuote(quote, intervals.get(quote.symbol), now)
+        if (!metadataFailed && intervals) anomalies?.observeQuote(quote, intervals.get(quote.symbol), at)
       }
     }
     if (received) {
@@ -191,10 +225,11 @@ export function createFundingMonitor({ fetchBinance, openMarkStream }, anomalies
     if (marks?.status === 'fulfilled') {
       // The socket may have supplied a newer tick while the fallback was in flight.
       const now = Date.now()
-      for (const quote of marks.value) if (now - quote.time < staleMs) merge(quote)
-      if (marks.value.some(quote => markets?.has(quote.symbol) && now - quote.time < staleMs)) lastFallbackAt = now
+      const at = exchangeNow()
+      for (const quote of marks.value) if (at - quote.time < staleMs) merge(quote)
+      if (marks.value.some(quote => markets?.has(quote.symbol) && at - quote.time < staleMs)) lastFallbackAt = now
     }
-    if (!metadataFailed) anomalies?.observeIntervals(intervals, markets, quotes, Date.now())
+    if (!metadataFailed) anomalies?.observeIntervals(intervals, markets, quotes, exchangeNow())
     const errors = results.filter(result => result.status === 'rejected').map(result => result.reason)
     if (errors.length) {
       const now = Date.now()
@@ -205,6 +240,7 @@ export function createFundingMonitor({ fetchBinance, openMarkStream }, anomalies
 
   function tick() {
     const now = Date.now()
+    for (const venue of Object.values(venues)) venue.tick(now, lifetime.signal)
     if (socket && now - Math.max(connectedAt, lastStreamAt) >= 10_000) reconnect()
     if (!socket && !connecting && now >= nextConnectAt) {
       connecting = connect().finally(() => { connecting = undefined })
@@ -212,7 +248,8 @@ export function createFundingMonitor({ fetchBinance, openMarkStream }, anomalies
     const live = streamFresh(now)
     if (!restWork && now >= nextRestAt) {
       nextRestAt = now + refreshMs
-      const missingUpdates = [...quotes.values()].some(quote => now - quote.time >= refreshMs * 2)
+      const at = exchangeNow()
+      const missingUpdates = [...quotes.values()].some(quote => at - quote.time >= refreshMs * 2)
       restWork = refresh(!live || missingUpdates).finally(() => { restWork = undefined })
     }
     if (!live || now - lastPublishedAt >= staleMs) queuePublish()
@@ -232,7 +269,7 @@ export function createFundingMonitor({ fetchBinance, openMarkStream }, anomalies
   async function handle(request) {
     if (request.method !== 'GET') return methodError()
     start()
-    if (!markets || !quotes.size) await restWork
+    if ((!markets || !quotes.size) && !snapshot()) await restWork
     const data = snapshot()
     return data ? jsonResponse(data) : jsonResponse({ message: '资金费率暂时无法更新，将自动重试。' }, 503)
   }
@@ -263,8 +300,31 @@ export function createFundingMonitor({ fetchBinance, openMarkStream }, anomalies
     disconnect()
     for (const subscriber of subscribers.keys()) subscriber.close()
     subscribers.clear()
-    await Promise.all([restWork, connecting])
+    await Promise.all([restWork, connecting, ...Object.values(venues).map(venue => venue.close())])
   }
 
-  return { handle, stream, start, close }
+  async function markPrices(symbols) {
+    start()
+    if (!quotes.size) await restWork
+    const at = exchangeNow()
+    return new Map([...new Set(symbols)].flatMap(symbol => {
+      const quote = quotes.get(symbol)
+      return quote && at - quote.time < staleMs ? [[symbol, Number(quote.markPrice)]] : []
+    }))
+  }
+
+  function binanceQuote(symbol) {
+    if (!metadataFailed && markets?.has(symbol)) return quotes.get(symbol)
+  }
+
+  function binanceCandidates(scheduledAt, at) {
+    if (metadataFailed || !markets || !streamFresh(Date.now())) return []
+    return [...quotes.values()].filter(q => markets.has(q.symbol) && q.symbol.endsWith('USDT')
+      && q.nextFundingTime === scheduledAt && q.rate && at >= q.time && at - q.time <= 4000)
+      .sort((a, b) => Math.abs(b.rate) - Math.abs(a.rate) || a.symbol.localeCompare(b.symbol))
+  }
+
+  return { handle, stream, start, close, markPrices, binanceQuote, binanceCandidates, settlementTime,
+    binanceStreaming: () => !metadataFailed && streamFresh(Date.now()),
+    binanceInterval: symbol => intervals?.get(symbol), running: () => !!timer && !lifetime.signal.aborted }
 }

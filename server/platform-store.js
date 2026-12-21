@@ -65,6 +65,34 @@ export function createPlatformStore(db) {
     SELECT asset,SUM(realized) AS realized,SUM(fees) AS fees,SUM(realized-fees) AS net FROM (
     SELECT realized_asset AS asset,realized,0 AS fees FROM owned UNION ALL SELECT fee_asset,0,fee FROM owned
     ) GROUP BY asset ORDER BY asset`)
+  // Copy settlements retain order-level amounts and submission time. The manual ledger retains each fill's timestamp.
+  const reviewAmounts = db.prepare(`WITH platform AS (
+    SELECT CASE o.market WHEN 'spot' THEN 'spot' ELSE 'manual' END AS source,
+      o.client_id,o.symbol,f.time,f.realized_asset,f.realized,f.fee_asset,f.fee
+    FROM ${joined} WHERE ${scope} AND f.time BETWEEN ? AND ?
+  ), amounts AS (
+    SELECT source,client_id,symbol,time,realized_asset AS asset,realized,0 AS fees FROM platform
+    UNION ALL SELECT source,client_id,symbol,time,fee_asset,0,fee FROM platform
+    UNION ALL SELECT 'copy',e.client_id,e.symbol,e.time,json_extract(a.value,'$.asset'),
+      json_extract(a.value,'$.realized'),json_extract(a.value,'$.fees')
+    FROM copy_executions e, json_each(e.amounts) a
+    WHERE e.environment=? AND e.user_id=? AND e.key_identity=? AND e.time BETWEEN ? AND ?
+  ), breakdown AS (
+    SELECT 'total' AS kind,source,NULL AS day,NULL AS symbol,asset,
+      sum(realized) AS realized,sum(fees) AS fees,count(DISTINCT client_id) AS orders
+      FROM amounts GROUP BY source,asset
+    UNION ALL SELECT 'symbol',source,NULL,symbol,asset,sum(realized),sum(fees),count(DISTINCT client_id)
+      FROM amounts GROUP BY source,symbol,asset
+    UNION ALL SELECT 'day',source,strftime('%Y-%m-%d',time / 1000,'unixepoch','+8 hours') AS day,NULL,asset,
+      sum(realized),sum(fees),NULL FROM amounts GROUP BY source,day,asset
+  ) SELECT *,realized-fees AS net FROM breakdown ORDER BY day,source,symbol,asset`)
+  const reviewPending = db.prepare(`SELECT
+    (SELECT count(*) FROM platform_orders o WHERE ${scope} AND o.next_check IS NOT NULL
+      AND (o.time BETWEEN ? AND ? OR EXISTS (SELECT 1 FROM platform_fills f
+        WHERE (f.environment,f.user_id,f.market,f.client_id)=(o.environment,o.user_id,o.market,o.client_id)
+          AND f.time BETWEEN ? AND ?)))
+    + (SELECT count(*) FROM copy_executions WHERE environment=? AND user_id=?
+      AND key_identity=? AND amounts IS NULL AND time BETWEEN ? AND ?) AS pendingCount`)
   const counts = db.prepare(`SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM platform_fills f WHERE
     (f.environment,f.user_id,f.market,f.client_id)=(o.environment,o.user_id,o.market,o.client_id))) AS total,
     count(*) FILTER (WHERE next_check IS NOT NULL) AS pendingCount FROM platform_orders o WHERE ${scope}`)
@@ -80,6 +108,19 @@ export function createPlatformStore(db) {
     f.quantity,f.price,f.time,f.trade_id AS tradeId FROM ${joined} WHERE ${scope} AND o.market='futures'
     ORDER BY f.time,length(f.trade_id),f.trade_id`)
   const scoped = (environment, userId, keys) => [environment, userId, Number(keys != null), keys?.futures ?? null, keys?.spot ?? null]
+
+  function pnlReview(environment, userId, params, keys, window) {
+    const period = [window.from ?? 0, window.through]
+    const copyParams = [environment, userId, keys?.futures ?? null, ...period]
+    const review = { ...window, series: [], symbols: [], totals: [],
+      pendingCount: reviewPending.get(...params, ...period, ...period, ...copyParams).pendingCount }
+    for (const { kind, day, symbol, orders, ...amount } of reviewAmounts.iterate(...params, ...period, ...copyParams)) {
+      if (kind === 'day') review.series.push({ day, ...amount })
+      else if (kind === 'symbol') review.symbols.push({ symbol, orders, ...amount })
+      else review.totals.push({ orders, ...amount })
+    }
+    return review
+  }
 
   return {
     record(environment, userId, market, clientOrderId, intent) {
@@ -163,7 +204,10 @@ export function createPlatformStore(db) {
     futuresFills(environment, userId, keys) {
       return futuresFills.all(...scoped(environment, userId, keys)).map(row => ({ ...row, quantity: Number(row.quantity) }))
     },
-    report(environment, userId, page = 1, keys) {
+    spotInventory(environment, userId, keys) {
+      return spot.all(...scoped(environment, userId, keys))
+    },
+    report(environment, userId, page = 1, keys, reviewWindow) {
       const params = scoped(environment, userId, keys)
       const pageSize = 20
       db.exec('BEGIN')
@@ -173,6 +217,7 @@ export function createPlatformStore(db) {
           return { ...row, settled: Boolean(row.settled), amounts: orderAmounts.all(...key, ...key) }
         })
         const report = { ...counts.get(...params), pageSize, rows, totals: totals.all(...params), spot: spot.all(...params) }
+        if (reviewWindow) report.review = pnlReview(environment, userId, params, keys, reviewWindow)
         db.exec('COMMIT')
         return report
       } catch (error) {

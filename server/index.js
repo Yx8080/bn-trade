@@ -60,6 +60,7 @@ async function start() {
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
   server.listen(port, host, () => {
+    api.startNews()
     const address = server.address()
     const hostname = address.family === 'IPv6' ? '[' + address.address + ']' : address.address
     console.log(`交易工作台已启动 http://${hostname}:${address.port}`)

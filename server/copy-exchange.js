@@ -230,6 +230,7 @@ export function createCopyExchange(env, user, environment) {
   }
 
   return {
+    now: env.clocks?.binance.now,
     positions,
     isPlatformManualPosition: actual => isPlatformManualPosition(env, user, environment, actual),
     open: (symbol, direction, amount, id, leverage, sizingMode = 'notional', guard, limitEntry) =>

@@ -1,58 +1,62 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   ArrowDown,
+  ArrowRight,
   ArrowUp,
-  Coin,
-  EditPen,
   Finished,
   FolderOpened,
-  Link,
   List,
   Search,
+  Sort,
   Timer,
 } from '@element-plus/icons-vue'
-import { usePortfolioHistory } from '../usePortfolioHistory'
+import { usePortfolioHistory, type MonitoredPosition } from '../usePortfolioHistory'
+import { binancePerpetual, monitorUnderlying } from '../../shared/lead-portfolios.js'
+import type { FuturesSession } from '../futures'
+import { useTradingAccount } from '../useTradingAccount'
 import { formatReturnRate } from '../pnl'
-import { createManualPosition, detailUrl, fetchCloseMailState, formatAmount, formatNumber, formatTradeAmount, formatTradeTime,
-  sendCloseMailTest, type CloseMailState, type ObservedPositionStatus } from '../trades'
-import type { LeadPortfolio } from '../portfolios'
+import { formatAmount, formatTradeTime, type PositionAssetSummary } from '../trades'
+import { leadSourceNames, portfolioDisplayId, portfolioDisplayName, type MonitorPortfolio } from '../portfolios'
+import AssetPositionPanel from './AssetPositionPanel.vue'
 import ClosedPositions from './ClosedPositions.vue'
-import MonitoredPositionTrades from './MonitoredPositionTrades.vue'
-import ScrollingTable from './ScrollingTable.vue'
 
-const props = defineProps<{ entries: LeadPortfolio[]; visible: boolean }>()
-const emit = defineEmits<{ edit: []; quote: [symbol: string] }>()
+const props = defineProps<{ entries: MonitorPortfolio[]; visible: boolean; session: FuturesSession | null; token: string }>()
+const emit = defineEmits<{ manage: [adding: boolean]; quote: [symbol: string] }>()
+const ownOnly = ref(false)
+const lossOnly = ref(false)
+watch(() => props.session, session => { if (!session) ownOnly.value = false })
+const { account: ownAccount, error: ownError, refreshAccount: refreshOwnAccount } = useTradingAccount(
+  () => 'futures', () => props.visible && ownOnly.value ? props.session : null, () => props.token,
+)
+const heldAssets = computed(() => {
+  if (!ownOnly.value) return
+  const assets = new Set<string>()
+  for (const position of ownAccount.value?.positions ?? []) {
+    const contract = binancePerpetual(position.symbol)
+    if (contract && Number(position.quantity)) assets.add(contract.underlying)
+  }
+  return [...assets].sort().join(',')
+})
 const {
   symbolInput,
   symbolFilter,
-  positionStatus,
   portfolios,
   statusError,
   positionPnl,
   positionPnlError,
   loading,
-  pinned,
   positionGroups,
   updatedAtById,
   search,
-  selectStatus,
-  loadMore,
   start,
   stop,
   updateManualPosition,
-  portfolioName: name,
-} = usePortfolioHistory(props.entries)
-const watchlist = computed(() => {
-  const byId = new Map(positionPnl.value?.closedPositions.map(row => [row.portfolioId, row]))
-  return props.entries.map(entry => {
-    const closed = byId.get(entry.id)
-    return { ...entry, closed, winRate: closed?.withPnl ? closed.wins / closed.withPnl : null }
-  })
-})
-const statusLabels = { open: '未平仓', closed: '已全平', unmatched: '待归集', '': '全部状态' }
+} = usePortfolioHistory(props.entries, () => heldAssets.value)
+const names = computed(() => new Map(props.entries.map(entry => [entry.id, portfolioDisplayName(entry)])))
+const name = (id: string) => names.value.get(id) ?? portfolioDisplayId(id)
 const tabs = [
-  { id: 'trades', label: '开仓监控', icon: FolderOpened },
+  { id: 'trades', label: '标的监控', icon: FolderOpened },
   { id: 'closed', label: '已平仓位', icon: Finished },
 ] as const
 type LedgerTab = (typeof tabs)[number]['id']
@@ -61,6 +65,7 @@ const openedPositions = ref(false)
 
 function selectTab(id: LedgerTab) {
   activeTab.value = id
+  expandedAsset.value = ''
   if (id === 'closed') openedPositions.value = true
 }
 
@@ -81,219 +86,226 @@ function navigateTabs(event: KeyboardEvent) {
   list.querySelector<HTMLButtonElement>('#ledger-tab-' + id)?.focus()
 }
 let away = false
-const mailRequest = new AbortController()
-const mailState = ref<CloseMailState | 'loading' | 'unavailable'>('loading')
-const mailLabels = { enabled: '已配置', disabled: '未启用', invalid: '配置不全', loading: '检查中', unavailable: '状态不可用' }
-const sendingTest = ref(false)
-const mailResult = ref<{ message: string; error?: boolean }>()
-async function testMail() {
-  if (sendingTest.value || mailState.value !== 'enabled') return
-  sendingTest.value = true
-  mailResult.value = undefined
-  try {
-    mailResult.value = { message: await sendCloseMailTest(mailRequest.signal) }
-  } catch (cause) {
-    if (!mailRequest.signal.aborted) mailResult.value = {
-      error: true, message: cause instanceof Error && cause.name !== 'TimeoutError' ? cause.message : '未确认发送结果，请先查看收件箱。',
-    }
-  } finally { sendingTest.value = false }
-}
+const monitorActive = ref(false)
 function syncVisibility() {
-  if (props.visible && !document.hidden && !away) start()
+  monitorActive.value = props.visible && !document.hidden && !away
+  if (monitorActive.value) start()
   else stop()
 }
-function leave() { away = true; stop() }
+function leave() { away = true; syncVisibility() }
 function returnToPage() { away = false; syncVisibility() }
 watch(() => props.visible, syncVisibility, { flush: 'sync' })
 onMounted(() => {
-  void fetchCloseMailState(mailRequest.signal).then(state => { mailState.value = state }, () => {
-    if (!mailRequest.signal.aborted) mailState.value = 'unavailable'
-  })
   document.addEventListener('visibilitychange', syncVisibility)
   window.addEventListener('pagehide', leave)
   window.addEventListener('pageshow', returnToPage)
   syncVisibility()
 })
 onUnmounted(() => {
-  mailRequest.abort()
   document.removeEventListener('visibilitychange', syncVisibility)
   window.removeEventListener('pagehide', leave)
   window.removeEventListener('pageshow', returnToPage)
   stop()
 })
 const selected = ref('')
-const rows = computed(() => selected.value ? positionGroups.value.filter(row => row.portfolioId === selected.value) : positionGroups.value)
-type PositionGroup = (typeof rows.value)[number]
-const expanded = ref('')
-const manualMode = ref(false)
-const manualTradeIds = ref(new Set<string>())
-const manualSaving = ref(false)
-const manualError = ref('')
-const requestedPortfolio = ref<{ id: string }>()
-
-function resetManual(selecting = false) {
-  manualMode.value = selecting
-  manualTradeIds.value.clear()
-  manualError.value = ''
-}
-
-watch([selected, positionStatus, symbolFilter], () => {
-  expanded.value = ''
-  resetManual()
+const assetColumns = [
+  { field: 'long', label: '多仓（USDT）' }, { field: 'short', label: '空仓（USDT）' },
+  { field: 'observedAt', label: '监控到时间' },
+] as const
+type AssetSortField = (typeof assetColumns)[number]['field']
+const assetSort = ref<{ field: AssetSortField; direction: 'ascending' | 'descending' }>()
+const expandedAsset = ref('')
+const minimumStorageKey = 'bn-trade:monitor-asset-minimum-usdt'
+const minimumNotional = ref(100)
+try {
+  const stored = localStorage.getItem(minimumStorageKey)
+  const amount = Number(stored)
+  if (stored && Number.isFinite(amount) && amount >= 0) minimumNotional.value = amount
+} catch { /* Keep the default when browser storage is unavailable. */ }
+const minimumInput = ref<number | ''>(minimumNotional.value)
+watch(() => props.visible, visible => {
+  if (!visible) expandedAsset.value = ''
 })
 
-function showGroup(row: PositionGroup, selecting = false) {
-  if (manualSaving.value) return
-  expanded.value = !selecting && expanded.value === row.groupId ? '' : row.groupId
-  resetManual(selecting)
+function sortDirection(field: AssetSortField) {
+  return assetSort.value?.field === field ? assetSort.value.direction : undefined
 }
 
-function pickManualTrade(id: string, checked: boolean) {
-  if (checked) manualTradeIds.value.add(id)
-  else manualTradeIds.value.delete(id)
-  manualError.value = ''
+function sortAssets(field: AssetSortField) {
+  assetSort.value = { field, direction: sortDirection(field) === 'descending' ? 'ascending' : 'descending' }
 }
 
-async function saveManualPosition(row: PositionGroup) {
-  if (row.status !== 'unmatched' || !manualTradeIds.value.size || manualSaving.value) return
-  manualSaving.value = true
-  manualError.value = ''
-  try {
-    await createManualPosition(row.portfolioId, [...manualTradeIds.value])
-    updateManualPosition(row.portfolioId)
-    expanded.value = ''
-    resetManual()
-    requestedPortfolio.value = { id: row.portfolioId }
-    selectTab('closed')
-    await nextTick()
-    document.getElementById('ledger-tab-closed')?.focus()
-  } catch (cause) {
-    manualError.value = cause instanceof Error ? cause.message : '暂时无法归集所选成交。'
-  } finally {
-    manualSaving.value = false
+function applyMinimum() {
+  const amount = Number(minimumInput.value)
+  if (!Number.isFinite(amount) || amount < 0) {
+    minimumInput.value = minimumNotional.value
+    return
   }
+  minimumInput.value = amount
+  if (minimumNotional.value === amount) return
+  minimumNotional.value = amount
+  try { localStorage.setItem(minimumStorageKey, String(amount)) } catch { /* The filter remains available for this visit. */ }
 }
+
+function submitFilters() {
+  applyMinimum()
+  expandedAsset.value = ''
+  search()
+}
+
+function viewPortfolio(id: string) {
+  selected.value = id
+  selectTab('trades')
+}
+
+defineExpose({ viewPortfolio })
 
 const visiblePortfolios = computed(() => selected.value
   ? portfolios.value.filter(portfolio => portfolio.id === selected.value)
   : portfolios.value)
+const readingPositions = computed(() => visiblePortfolios.value.some(portfolio => portfolio.loading && !portfolio.loaded))
 const loaded = computed(() => visiblePortfolios.value.some(portfolio => portfolio.loaded))
-const failures = computed(() => visiblePortfolios.value.filter(portfolio => portfolio.error))
-const hasMore = computed(() => visiblePortfolios.value.some(portfolio => portfolio.nextPage))
-const paging = computed(() => visiblePortfolios.value.some(portfolio => portfolio.paging))
-const pagingError = computed(() => {
-  const failed = visiblePortfolios.value.find(portfolio => portfolio.pagingError)
-  return failed ? `${name(failed.id)} · ${failed.pagingError}` : ''
+interface OpenAsset extends PositionAssetSummary {
+  rows: MonitoredPosition[]
+  observedAt: number | null
+  pnl: Map<string, number>
+}
+const openByAsset = computed(() => {
+  const positions = new Map<string, OpenAsset>()
+  for (const row of positionGroups.value) {
+    if (row.status !== 'open' || (selected.value && row.portfolioId !== selected.value)) continue
+    const pnl = row.asset ? row.unrealizedPnl ?? null : null
+    if (lossOnly.value && !(pnl != null && pnl < 0)) continue
+    const underlying = monitorUnderlying(row.source ?? 'binance', row)
+    const group: OpenAsset = positions.get(underlying) ?? {
+      underlying, rows: [], observedAt: null, pnl: new Map(), long: 0, short: 0, unknown: 0, valued: 0, missing: 0,
+    }
+    group.rows.push(row)
+    if (row.observedAt != null && row.observedAt > (group.observedAt ?? 0)) group.observedAt = row.observedAt
+    if (pnl != null) group.pnl.set(row.asset, (group.pnl.get(row.asset) ?? 0) + pnl)
+    if (row.notionalUsdt == null) group.missing++
+    else {
+      const side = row.positionSide === 'LONG' ? 'long' : row.positionSide === 'SHORT' ? 'short' : 'unknown'
+      group[side] += row.notionalUsdt
+      group.valued++
+    }
+    positions.set(underlying, group)
+  }
+  return positions
 })
+const assetDetailRows = computed(() => {
+  const rows = openByAsset.value.get(expandedAsset.value)?.rows
+  if (!rows) return []
+  const order = new Map(props.entries.map(({ id }, index) => [id, index]))
+  return [...rows].sort((a, b) =>
+    (order.get(a.portfolioId) ?? order.size) - (order.get(b.portfolioId) ?? order.size)
+      || a.symbol.localeCompare(b.symbol) || a.key.localeCompare(b.key))
+})
+const assetRows = computed(() => {
+  const sort = assetSort.value
+  return [...openByAsset.value.values()].map(row => ({ ...row, gross: row.long + row.short + row.unknown,
+    longShare: longPositionShare(row.long, row.short),
+    positions: row.rows.length, pnl: [...row.pnl].sort(([a], [b]) => a.localeCompare(b)) }))
+    .sort((a, b) => {
+      if (sort) {
+        const availability = sort.field === 'observedAt'
+          ? Number(b.observedAt !== null) - Number(a.observedAt !== null)
+          : Number(b.valued > 0) - Number(a.valued > 0)
+        const amount = (a[sort.field] ?? 0) - (b[sort.field] ?? 0)
+        const order = availability || (sort.direction === 'ascending' ? amount : -amount)
+        if (order) return order
+      }
+      return b.gross - a.gross || b.positions - a.positions || a.underlying.localeCompare(b.underlying)
+    })
+})
+const filteredAssets = computed(() => assetRows.value.filter(asset => asset.missing > 0 || asset.gross >= minimumNotional.value))
+watch([selected, lossOnly, symbolFilter, minimumNotional, heldAssets], () => { expandedAsset.value = '' })
+const hiddenAssetCount = computed(() => assetRows.value.length - filteredAssets.value.length)
+const notional = computed(() => {
+  const totals = { long: 0, short: 0, unknown: 0, valued: 0, missing: 0 }
+  for (const amount of filteredAssets.value) {
+    totals.long += amount.long
+    totals.short += amount.short
+    totals.unknown += amount.unknown
+    totals.valued += amount.valued
+    totals.missing += amount.missing
+  }
+  return { ...totals, gross: totals.long + totals.short + totals.unknown }
+})
+const failures = computed(() => visiblePortfolios.value.filter(portfolio => portfolio.error))
 const observationFailures = computed(() => visiblePortfolios.value.filter(portfolio => portfolio.observation?.error))
 const monitoring = computed(() => visiblePortfolios.value.some(portfolio => portfolio.observation))
 const syncing = computed(() => visiblePortfolios.value.some(portfolio => portfolio.observation?.syncing))
+const streaming = computed(() => visiblePortfolios.value.some(portfolio => portfolio.observation?.streaming))
 const lastObserved = computed(() => Math.max(0, ...visiblePortfolios.value.map(p => p.observation?.lastSuccessAt ?? 0)))
 const emptyState = computed(() => {
   if (!props.entries.length) return { title: '尚未添加带单组合', detail: '保存组合后，后台会自动采集公开成交。' }
+  if (ownOnly.value && !ownAccount.value) return { title: ownError.value ? '当前持仓读取失败' : '正在读取我的持仓', detail: '' }
+  if (ownOnly.value && !heldAssets.value) return { title: '当前没有可对照的永续持仓', detail: '' }
   if (failures.value.length) return { title: '本地仓位读取未完成', detail: '点击「查询」重新读取。' }
   if (!loaded.value && loading.value) return { title: '正在读取本地仓位', detail: '' }
-  if (hasMore.value || paging.value) return { title: '正在查找仓位', detail: '' }
   if (syncing.value) return { title: '正在同步带单成交', detail: '' }
+  if (hiddenAssetCount.value) return { title: '当前标的均低于金额下限', detail: '将下限设为 0 可显示全部标的。' }
+  if (lossOnly.value) return { title: '暂无符合筛选条件的浮亏仓位', detail: '' }
   if (symbolFilter.value) return { title: '暂无符合查询条件的仓位', detail: '' }
-  return { title: positionStatus.value ? `暂无${statusLabels[positionStatus.value]}仓位` : '暂无本地仓位记录', detail: '' }
+  if (ownOnly.value) return { title: '当前筛选下没有与你持有相同标的的仓位', detail: '' }
+  return { title: '暂无未平仓位', detail: '' }
 })
 function pnlColor(value: number | null) {
   return value == null || value === 0 ? '' : value > 0 ? 'gain' : 'loss'
+}
+
+function longPositionShare(long: number, short: number) {
+  const total = long + short
+  return total > 0 ? long / total : null
+}
+
+function formatLongShortShare(longShare: number | null) {
+  return longShare === null ? '—' : `${formatReturnRate(longShare)} / ${formatReturnRate(1 - longShare)}`
 }
 </script>
 
 <template>
   <header class="page-heading">
-    <div>
-      <h1>带单监控</h1>
-      <p>查看币安实盘带单员的公开成交与平仓盈亏。</p>
-      <p>
-        成交邮件 <span class="status" :class="{ active: mailState === 'enabled' }">{{ mailLabels[mailState] }}</span>
-        <button v-if="mailState === 'enabled'" class="text-button" type="button" :disabled="sendingTest" @click="testMail">
-          {{ sendingTest ? '正在发送…' : '发送测试邮件' }}
-        </button>
-        <template v-if="mailState === 'disabled' || mailState === 'invalid'"> · SMTP 设置见「操作文档」</template>
-      </p>
-      <p v-if="mailResult" class="notice" :class="{ error: mailResult.error }" role="status">{{ mailResult.message }}</p>
-    </div>
-    <button class="btn" @click="emit('edit')">
-      <EditPen />
-      管理组合
+    <h1>带单监控</h1>
+    <button class="btn primary" type="button" aria-haspopup="dialog" @click="emit('manage', false)">
+      <List />监控组合 <span class="monitor-watch-count">{{ entries.length }}</span>
     </button>
   </header>
-  <div class="overview-grid">
-    <section class="profit-card" aria-label="已披露平仓盈亏">
-      <div class="profit-title">
-        <Coin />
-        <h2>已披露平仓盈亏</h2>
+  <section class="panel monitor-summary" aria-label="带单监控汇总">
+    <dl>
+      <div>
+        <dt title="按标的监控的当前筛选汇总">仓位合计</dt>
+        <dd>{{ formatAmount(notional.valued ? notional.gross : null) }} <small v-if="notional.valued">USDT</small></dd>
       </div>
-      <div class="profit-values">
-        <div v-for="item in positionPnl?.assets" :key="item.asset" class="profit-asset">
-          <div class="profit-value" :class="pnlColor(item.total)">
-            {{ formatAmount(item.total, true) }}
-            <small>{{ item.asset }}</small>
-          </div>
-          <dl class="profit-breakdown">
-            <div>
-              <dt>已平仓位累计盈亏</dt>
-              <dd :class="pnlColor(item.closed)">{{ formatAmount(item.closed, true) }}</dd>
-            </div>
-            <div>
-              <dt>当前持仓部分平仓盈亏</dt>
-              <dd :class="pnlColor(item.partial)">{{ formatAmount(item.partial, true) }}</dd>
-            </div>
-          </dl>
-        </div>
-        <div v-if="!positionPnl?.assets.length" class="profit-value empty-amount">—</div>
+      <div>
+        <dt>多仓</dt>
+        <dd>{{ formatAmount(notional.valued ? notional.long : null) }} <small v-if="notional.valued">USDT</small></dd>
       </div>
-      <div class="profit-caption">
-        <span class="legend-dot"></span>
-        当前跟踪组合 · 全部本地记录
+      <div>
+        <dt>空仓</dt>
+        <dd>{{ formatAmount(notional.valued ? notional.short : null) }} <small v-if="notional.valued">USDT</small></dd>
       </div>
-      <p v-if="positionPnlError" class="profit-caption" role="status">汇总更新失败。{{ positionPnlError }}</p>
-      <p v-else-if="positionPnl?.excludedCloses" class="profit-caption">
-        {{ positionPnl.excludedCloses }} 笔已披露平仓暂无法归入汇总
-      </p>
-      <p v-else-if="entries.length && !positionPnl" class="profit-caption" role="status">正在读取盈亏汇总…</p>
-    </section>
-    <section class="panel watchlist-card">
-      <div class="section-title">
-        <div class="title-icon"><List /></div>
-        <h2>跟踪组合</h2>
-        <span class="count">{{ entries.length }}</span>
+      <div>
+        <dt title="当前跟踪组合的本地已披露平仓盈亏，按结算币种合计">已披露盈亏合计</dt>
+        <dd v-for="item in positionPnl?.assets" :key="item.asset" :class="pnlColor(item.total)">
+          {{ formatAmount(item.total, true) }} <small>{{ item.asset }}</small>
+          <small v-if="item.partial != null" class="pnl-breakdown">
+            <span v-if="item.closed != null">已全平 {{ formatAmount(item.closed, true) }}</span>
+            <span>持仓减仓 {{ formatAmount(item.partial, true) }}</span>
+          </small>
+        </dd>
+        <dd v-if="!positionPnl?.assets.length">—</dd>
+        <dd v-if="positionPnlError" class="monitor-summary-note" role="status" :title="positionPnlError">汇总更新失败</dd>
+        <dd v-else-if="positionPnl?.excludedCloses" class="monitor-summary-note">
+          {{ positionPnl.excludedCloses }} 笔尚未归入
+        </dd>
+        <dd v-else-if="entries.length && !positionPnl" class="monitor-summary-note" role="status">正在读取…</dd>
       </div>
-      <div class="watchlist">
-        <a
-          v-for="(item, i) in watchlist"
-          :key="item.id"
-          class="lead-chip"
-          :href="detailUrl(item.id)"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          <span class="avatar" :class="'tone-' + (i % 4)">
-            {{ (name(item.id) === item.id ? '#' : name(item.id)).slice(0, 1) }}
-          </span>
-          <span class="lead-text">
-            <strong>{{ name(item.id) }}</strong>
-            <small v-if="name(item.id) !== item.id">{{ item.id }}</small>
-          </span>
-          <span class="lead-win-rate" title="盈利仓位数 ÷ 盈亏完整的本地已平仓位数，含零盈亏仓位。">
-            <small>本地平仓胜率</small>
-            <strong>{{ !positionPnl && !positionPnlError ? '读取中…' : formatReturnRate(item.winRate) }}</strong>
-            <small v-if="item.closed?.withPnl">{{ item.closed.wins }}/{{ item.closed.withPnl }} 仓盈利</small>
-            <small v-else-if="item.closed?.total === 0">暂无已平仓</small>
-            <small v-if="item.closed && item.closed.withPnl < item.closed.total">{{ item.closed.total - item.closed.withPnl }} 仓盈亏缺失</small>
-          </span>
-          <Link class="external-icon" aria-hidden="true" />
-        </a>
-        <button v-if="!entries.length" class="btn" @click="emit('edit')">添加第一个带单组合</button>
-      </div>
-    </section>
-  </div>
+    </dl>
+  </section>
 
-  <section class="panel ledger-card" aria-label="带单记录">
+  <section class="panel ledger-card monitor-ledger" aria-label="带单记录">
     <div class="ledger-heading ledger-tab-header">
       <div class="ledger-tabs" role="tablist" aria-label="带单记录" @keydown="navigateTabs">
         <button v-for="tab in tabs" :id="'ledger-tab-' + tab.id" :key="tab.id" type="button" role="tab"
@@ -303,40 +315,58 @@ function pnlColor(value: number | null) {
           {{ tab.label }}
         </button>
       </div>
-      <span class="status" :class="{ active: monitoring && !statusError && !observationFailures.length }">
-        <i></i>
-        {{ statusError ? '状态读取失败' : observationFailures.length ? '同步异常' : syncing ? '同步中' : monitoring ? '后台监控中' : entries.length ? '未加入后台监控' : '等待添加组合' }}
-      </span>
+      <div class="monitor-statuses">
+        <span v-if="activeTab === 'trades'" class="monitor-result-count" role="status">
+          {{ filteredAssets.length }} 个标的 · {{ notional.valued + notional.missing }} 个仓位
+        </span>
+        <span v-if="streaming" class="status active"><i></i>Hyperliquid 实时</span>
+        <span v-if="!streaming || statusError || observationFailures.length || syncing" class="status"
+          :class="{ active: monitoring && !statusError && !observationFailures.length }">
+          <i></i>
+          {{ statusError ? '状态读取失败' : observationFailures.length ? '同步异常' : syncing ? '同步中' : monitoring ? '后台监控中' : entries.length ? '未加入后台监控' : '等待添加组合' }}
+        </span>
+      </div>
     </div>
     <div v-show="activeTab === 'trades'" id="ledger-panel-trades" role="tabpanel"
-      aria-labelledby="ledger-tab-trades" :aria-busy="loading">
-      <form class="filters" @submit.prevent="search">
+      aria-labelledby="ledger-tab-trades" :aria-busy="readingPositions">
+      <form class="filters" @submit.prevent="submitFilters">
         <label class="field">
           <span>带单组合</span>
           <select v-model="selected">
             <option value="">全部组合</option>
             <option v-for="item in entries" :key="item.id" :value="item.id">
-              {{ name(item.id) }}
+              {{ name(item.id) }} · {{ leadSourceNames[item.source] }}
             </option>
           </select>
         </label>
         <label class="field">
-          <span>交易对</span>
-          <input v-model="symbolInput" type="search" placeholder="如 BTC 或 BTCUSDT" autocomplete="off" spellcheck="false" />
+          <span>标的或交易对</span>
+          <input v-model="symbolInput" type="search" placeholder="如 NVDA 或 xyz:NVDA"
+            autocomplete="off" spellcheck="false" />
         </label>
-        <label class="field">
-          <span>仓位状态</span>
-          <select :value="positionStatus" @change="selectStatus(($event.target as HTMLSelectElement).value as ObservedPositionStatus | '')">
-            <option v-for="(label, value) in statusLabels" :key="value" :value="value">{{ label }}</option>
-          </select>
+        <label class="field" title="按同一标的的仓位合计筛选，0 显示全部">
+          <span>最低标的金额（USDT）</span>
+          <input v-model.number="minimumInput" type="number" min="0" step="any" inputmode="decimal"
+            placeholder="0 显示全部" @change="applyMinimum" />
         </label>
         <div class="filter-actions">
+          <label class="held-filter" :title="session ? undefined : '绑定合约账户后可使用'">
+            <input v-model="ownOnly" type="checkbox" :disabled="!session" />
+            <span>仅看我持有</span>
+          </label>
+          <label class="held-filter">
+            <input v-model="lossOnly" type="checkbox" />
+            <span>仅看浮亏</span>
+          </label>
           <button type="submit" class="btn primary" :disabled="!entries.length">
             <Search />
             查询
           </button>
         </div>
       </form>
+      <p v-if="ownOnly && ownError" class="notice warning" role="status">{{ ownError }}
+        <button type="button" class="text-button" @click="refreshOwnAccount()">重试</button>
+      </p>
       <p v-if="statusError" class="notice warning" role="status">后台监控状态读取失败。{{ statusError }}</p>
       <p v-for="item in failures" :key="item.id" class="notice warning" role="status">
         {{ name(item.id) }} · 本地记录读取失败。{{ item.error }}
@@ -344,141 +374,149 @@ function pnlColor(value: number | null) {
       <p v-for="item in observationFailures" :key="'observation:' + item.id" class="notice warning" role="status">
         {{ name(item.id) }} · {{ item.observation?.error }}
       </p>
-      <ScrollingTable label="带单仓位" :has-more="hasMore" :loading="paging" :error="pagingError"
-        :reset-key="`${selected}:${positionStatus}:${symbolFilter}`"
-        :paused="loading || !visible || activeTab !== 'trades'" @more="loadMore(selected, $event)">
-        <table>
-          <thead>
-            <tr>
-              <th>交易对</th>
-              <th>持仓方向</th>
-              <th class="numeric">已披露平仓盈亏</th>
-              <th>带单员</th>
-              <th class="numeric">开仓均价</th>
-              <th class="numeric">累计开仓</th>
-              <th class="numeric">累计平仓</th>
-              <th class="numeric">本地剩余数量</th>
-              <th>最近成交</th>
-              <th>监控到时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
+      <div v-if="filteredAssets.length" class="monitor-records">
+        <table class="monitor-table asset-summary" role="table" aria-label="标的仓位汇总">
+          <thead><tr>
+            <th>标的</th>
+            <th class="numeric" title="已披露的浮动盈亏，按结算币种合计">浮动盈亏</th>
+            <th class="numeric" title="按已估值的多仓和空仓金额计算，多仓占比在前">多空比</th>
+            <th v-for="column in assetColumns" :key="column.field" scope="col" class="sortable-header"
+              :class="{ numeric: column.field !== 'observedAt' }" :aria-sort="sortDirection(column.field)">
+              <button type="button" class="asset-sort"
+                :title="sortDirection(column.field) === 'descending' ? '升序排列' : '降序排列'"
+                @click="sortAssets(column.field)">
+                {{ column.label }}
+                <component :is="sortDirection(column.field) === 'ascending' ? ArrowUp
+                  : sortDirection(column.field) === 'descending' ? ArrowDown : Sort" aria-hidden="true" />
+              </button>
+            </th>
+          </tr></thead>
           <tbody>
-            <template v-for="row in rows" :key="row.groupId">
-              <tr>
-                <td>
-                  <button
-                    v-if="typeof row.symbol === 'string' && row.symbol.endsWith('USDT')"
-                    class="text-button"
-                    :aria-label="'查看 ' + row.symbol + ' 合约行情'"
-                    @click="emit('quote', row.symbol)"
-                  >
-                    {{ row.symbol }}
+            <tr v-for="asset in filteredAssets" :key="asset.underlying">
+                <td data-label="标的">
+                  <button type="button" class="text-button asset-link"
+                    :aria-label="'查看 ' + asset.underlying + ' 仓位明细'"
+                    aria-haspopup="dialog" @click="expandedAsset = asset.underlying">
+                    {{ asset.underlying }}
+                    <ArrowRight aria-hidden="true" />
                   </button>
-                  <strong v-else>{{ row.symbol }}</strong>
                 </td>
-                <td>
-                  <span class="direction" :class="row.positionSide === 'LONG' ? 'long' : 'short'">
-                    {{ row.positionSide === 'LONG' ? '多仓' : '空仓' }}
+                <td class="numeric asset-pnl" :data-label="asset.pnl.length ? '浮动盈亏' : undefined">
+                  <div v-for="[currency, value] in asset.pnl" :key="currency" :class="pnlColor(value)">
+                    {{ formatAmount(value, true) }} <small>{{ currency }}</small>
+                  </div>
+                </td>
+                <td class="numeric" data-label="多空比">
+                  <strong>{{ formatLongShortShare(asset.longShare) }}</strong>
+                  <span v-if="asset.longShare !== null" class="exposure-bar" aria-hidden="true">
+                    <span :style="{ width: (asset.longShare * 100) + '%' }"></span>
                   </span>
-                  <small v-if="row.status === 'unmatched'" class="unmatched-label">开平记录不全</small>
-                  <small v-else-if="row.status === 'closed'" class="closed-label">已全平</small>
+                  <small v-if="asset.missing" class="unmatched-label">{{ asset.missing }} 仓待估值</small>
+                  <small v-if="asset.unknown" class="unmatched-label">方向未披露</small>
                 </td>
-                <td class="numeric pnl-cell" :class="pnlColor(row.closingPnl)">
-                  {{ formatAmount(row.closingPnl, true) }} <small v-if="row.closingPnl != null">{{ row.asset }}</small>
-                  <small v-if="row.missingPnl" class="unmatched-label">披露不全</small>
-                </td>
-                <td>
-                  <a
-                    class="trader-link"
-                    :href="detailUrl(row.portfolioId)"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    {{ name(row.portfolioId) }}
-                  </a>
-                </td>
-                <td class="numeric">
-                  {{ formatTradeAmount(row.avgOpenPrice) }} <small v-if="row.avgOpenPrice != null">{{ row.asset }}</small>
-                </td>
-                <td class="numeric">
-                  {{ formatNumber(row.openedVolume) }} <small v-if="row.openedVolume != null">{{ row.baseAsset }}</small>
-                </td>
-                <td class="numeric">
-                  {{ formatNumber(row.closedVolume) }} <small>{{ row.baseAsset }}</small>
-                </td>
-                <td class="numeric">
-                  {{ formatNumber(row.remaining) }} <small v-if="row.remaining != null">{{ row.baseAsset }}</small>
-                </td>
-                <td class="time-cell">{{ formatTradeTime(row.updatedAt) }}</td>
-                <td class="time-cell">{{ row.observedAt == null ? '未记录' : formatTradeTime(row.observedAt) }}</td>
-                <td>
-                  <div class="position-actions">
-                    <button type="button" class="text-button" :aria-expanded="expanded === row.groupId"
-                      :aria-controls="'position-trades-' + row.groupId" :disabled="manualSaving" @click="showGroup(row)">
-                      {{ expanded === row.groupId ? '收起明细' : row.openedAt == null ? '查看平仓明细' : '查看开仓明细' }}
-                      <component :is="expanded === row.groupId ? ArrowUp : ArrowDown" aria-hidden="true" />
-                    </button>
-                    <button v-if="row.status === 'unmatched' && (expanded !== row.groupId || !manualMode)" type="button"
-                      class="text-button" :disabled="manualSaving" @click="showGroup(row, true)">手动归集</button>
-                  </div>
-                </td>
-              </tr>
-              <tr v-if="expanded === row.groupId" :id="'position-trades-' + row.groupId" class="position-details-row">
-                <td colspan="11">
-                  <div v-if="manualMode && row.status === 'unmatched'" class="manual-selection">
-                    <p role="status">请勾选已确认全平的平仓成交。已选 {{ manualTradeIds.size }} 笔。</p>
-                    <button type="button" class="btn small" :disabled="manualSaving" @click="resetManual()">取消</button>
-                    <button type="button" class="btn primary small" :disabled="!manualTradeIds.size || manualSaving"
-                      @click="saveManualPosition(row)">{{ manualSaving ? '正在归集…' : '归集到已平仓位' }}</button>
-                  </div>
-                  <p v-if="manualError" class="notice error" role="alert">{{ manualError }}</p>
-                  <MonitoredPositionTrades :group="row" :portfolio-id="row.portfolioId" :visible="visible && activeTab === 'trades'"
-                    :selecting="manualMode && row.status === 'unmatched'" :selected="manualTradeIds" :saving="manualSaving"
-                    @pick="pickManualTrade" />
-                </td>
-              </tr>
-            </template>
+                <td class="numeric" data-label="多仓（USDT）">{{ formatAmount(asset.valued ? asset.long : null) }}</td>
+                <td class="numeric" data-label="空仓（USDT）">{{ formatAmount(asset.valued ? asset.short : null) }}</td>
+                <td class="time-cell" data-label="监控到时间">{{ asset.observedAt == null ? '未记录' : formatTradeTime(asset.observedAt) }}</td>
+            </tr>
           </tbody>
         </table>
-      </ScrollingTable>
-      <div v-if="!rows.length && !pagingError" class="empty-state">
+      </div>
+      <div v-else class="empty-state">
         <span class="empty-icon"><List /></span>
         <strong>{{ emptyState.title }}</strong>
         <p v-if="emptyState.detail">{{ emptyState.detail }}</p>
+        <button v-if="!entries.length" class="btn" type="button" @click="emit('manage', true)">添加带单组合</button>
       </div>
       <div class="ledger-footer">
         <span>
           <Timer />
           北京时间 UTC+8
         </span>
-        <span v-if="loading">正在读取本地仓位</span>
+        <span v-if="readingPositions">正在读取本地仓位</span>
         <span v-else-if="lastObserved">最近采样 {{ formatTradeTime(lastObserved) }}</span>
-        <span>
-          全部本地历史
-          <template v-if="loaded"> · 已加载 {{ rows.length }} 个仓位</template>
+        <span v-if="hiddenAssetCount || notional.missing">
+          <template v-if="hiddenAssetCount">已过滤 {{ hiddenAssetCount }} 个小额标的</template>
+          <template v-if="hiddenAssetCount && notional.missing"> · </template>
+          <template v-if="notional.missing">{{ notional.missing }} 个仓位待估值</template>
         </span>
       </div>
     </div>
     <div v-show="activeTab === 'closed'" id="ledger-panel-closed" role="tabpanel" aria-labelledby="ledger-tab-closed">
       <ClosedPositions v-if="openedPositions" :entries="entries" :updated-at-by-id="updatedAtById"
-        :visible="visible && activeTab === 'closed'" :requested-portfolio="requestedPortfolio"
-        @quote="emit('quote', $event)" @unassign="updateManualPosition" />
+        :visible="visible && activeTab === 'closed'" @quote="emit('quote', $event)" @updated="updateManualPosition" />
     </div>
   </section>
-  <p v-if="entries.length && activeTab === 'trades'" class="footnote">
-    {{ pinned ? '浏览较早记录时保留当前查询结果。点击「查询」重新读取。' : '成交由服务在后台同步，本页从 SQLite 读取记录。' }}
-  </p>
+  <AssetPositionPanel v-if="expandedAsset" :underlying="expandedAsset" :rows="assetDetailRows"
+    :names="names" :visible="monitorActive && activeTab === 'trades'" @close="expandedAsset = ''" @quote="emit('quote', $event)" />
 </template>
 
 <style scoped>
-.position-actions { display: flex; flex-wrap: wrap; gap: 6px 14px; }
-.position-actions svg { width: 12px; }
-.unmatched-label, .closed-label { display: block; margin-top: 3px; font-weight: 400; }
-.unmatched-label { color: #74591f; }
-.closed-label { color: var(--muted); }
-.position-details-row > td { padding: 12px 22px; background: #f4f7f3; }
-.position-details-row :deep(.scrolling-table) { max-height: min(34vh, 18rem); border: 1px solid #e3e9e2; border-radius: 6px; background: white; }
-.manual-selection { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
-.manual-selection p { flex: 1 1 auto; margin: 0; color: var(--muted); font-size: 13px; }
+.monitor-ledger { overflow: visible; }
+.monitor-watch-count { padding: 0 5px; border-radius: 4px; background: #ffffff29; font-size: 11px; }
+.monitor-summary { margin-bottom: 14px; }
+.monitor-summary dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(0, 1.3fr);
+  margin: 0;
+}
+.monitor-summary dl > div { padding: 10px 15px; min-width: 0; }
+.monitor-summary dl > div + div { border-inline-start: 1px solid var(--line); }
+.monitor-summary dt { margin-bottom: 3px; color: var(--muted); font-size: 12px; }
+.monitor-summary dd { margin: 0; font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.monitor-summary dd small { color: var(--muted); font-size: 11px; font-weight: 500; }
+.pnl-breakdown { display: flex; flex-wrap: wrap; gap: 1px 9px; margin-top: 2px; }
+.monitor-summary .monitor-summary-note { margin-top: 3px; color: var(--muted); font-size: 11px; font-weight: 500; }
+.monitor-statuses { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.monitor-result-count { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.asset-summary :is(th,td):nth-child(1) { width: 14%; }
+.asset-summary :is(th,td):nth-child(2) { width: 17%; }
+.asset-summary :is(th,td):nth-child(3) { width: 12%; }
+.asset-summary :is(th,td):last-child { width: 21%; }
+.asset-summary td { height: 37px; }
+.asset-link { font-size: 14px; }
+.asset-link svg { width: 12px; }
+.asset-pnl > div { font-weight: 600; }
+.asset-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: normal;
+  text-align: inherit;
+}
+.asset-sort svg { width: 12px; height: 12px; }
+.asset-sort:hover, .asset-summary th[aria-sort] .asset-sort { color: var(--green); }
+.exposure-bar {
+  display: block;
+  width: 62px;
+  height: 4px;
+  margin: 5px 0 0 auto;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #cb776c;
+}
+.exposure-bar > span { display: block; height: 100%; background: #57a677; }
+.unmatched-label { display: block; margin-top: 3px; font-weight: 400; color: #74591f; }
+.held-filter { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; white-space: nowrap; font-size: 13px; }
+.held-filter input { margin: 0; accent-color: var(--green); }
+.held-filter input:disabled + span { color: var(--muted); }
+@media (max-width: 690px) {
+  .monitor-summary dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .monitor-summary dl > div:nth-child(n+3) { border-block-start: 1px solid var(--line); }
+  .monitor-summary dl > div:nth-child(3) { border-inline-start: 0; }
+}
+@container (max-width: 640px) {
+  .asset-summary, .asset-summary :is(thead,tbody) { display: block; }
+  .asset-summary tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 10px; padding: 8px 12px; }
+  .asset-summary thead tr { background: #f5f7f3; }
+  .asset-summary thead th:not(.sortable-header) { display: none; }
+  .asset-summary :is(th,td):nth-child(n) { width: auto; height: auto; border: 0; padding: 0; text-align: left; }
+  .asset-summary td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); font-size: 11px; }
+  .asset-summary tbody tr { border-bottom: 1px solid var(--line); }
+  .asset-summary .exposure-bar { margin-inline-start: 0; }
+}
 </style>

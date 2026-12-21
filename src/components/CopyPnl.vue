@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef, watch } from 'vue'
 import { Lock, Refresh } from '@element-plus/icons-vue'
-import { getCopyPnl, getPlatformPnl, getPlatformValuation, type PlatformValuation, type CopyAmount, type FuturesSession } from '../futures'
+import { getAccountValuation, getCopyPnl, getPlatformPnl, type AccountValuation, type FuturesSession } from '../futures'
+import { isLongPosition } from '../position-funding'
 import type { LeadPortfolio } from '../portfolios'
-import { formatAmount, formatFee, formatNumber, formatTradeTime } from '../trades'
+import { formatNumber, formatPnlAmount, formatPnlPrice, formatTradeTime } from '../trades'
 import { usePagedRows } from '../usePagedRows'
-import ExchangeActivity from './ExchangeActivity.vue'
+import PnlReview from './PnlReview.vue'
 import ScrollingTable from './ScrollingTable.vue'
 
 const props = defineProps<{ session: FuturesSession | null; token: string; entries: LeadPortfolio[] }>()
 const revision = ref(0)
+const views = { review: '盈亏复盘', positions: '持仓估值', orders: '历史订单' } as const
+const view = ref<keyof typeof views>('review')
 const source = ref<'copy' | 'manual'>('copy')
 const names = computed(() => new Map(props.entries.map(entry => [entry.id, entry.name || entry.id])))
 const columns = [
@@ -17,39 +20,45 @@ const columns = [
 ] as const
 
 const accountScope = () => props.session ? props.token : ''
-const copy = usePagedRows(accountScope, revision, getCopyPnl, row => row.clientOrderId)
-const manual = usePagedRows(accountScope, revision, getPlatformPnl, row => `${row.market}:${row.clientOrderId}`)
-const valuation = shallowRef<PlatformValuation | null>(null)
+const copy = usePagedRows(() => view.value === 'positions' || (view.value === 'orders' && source.value === 'copy')
+  ? accountScope() : '', revision, getCopyPnl, row => row.clientOrderId)
+const manual = usePagedRows(() => view.value === 'orders' && source.value === 'manual' ? accountScope() : '',
+  revision, getPlatformPnl, row => `${row.market}:${row.clientOrderId}`)
+const valuation = shallowRef<AccountValuation | null>(null)
 const valuationError = ref('')
-watch([() => props.token, revision], async ([token], _, onCleanup) => {
-  if (!props.session || !token) return
-  const controller = new AbortController()
-  onCleanup(() => controller.abort())
+const valuationLoading = ref(false)
+watch([accountScope, view, revision], async ([token, selected], _, onCleanup) => {
   valuationError.value = ''
   valuation.value = null
+  valuationLoading.value = Boolean(token) && selected === 'positions'
+  if (!token || selected !== 'positions') return
+  const controller = new AbortController()
+  onCleanup(() => controller.abort())
   try {
-    const result = await getPlatformValuation(token, controller.signal)
+    const result = await getAccountValuation(token, controller.signal)
     if (!controller.signal.aborted) valuation.value = result
   } catch (cause) {
     if (!controller.signal.aborted) valuationError.value = cause instanceof Error ? cause.message : '持仓估值暂不可用。'
+  } finally {
+    if (!controller.signal.aborted) valuationLoading.value = false
   }
 }, { immediate: true })
 const copyData = computed(() => copy.snapshot.value?.data)
-const manualData = computed(() => manual.snapshot.value?.data)
-const ledger = computed(() => source.value === 'copy' ? copy : manual)
-const pendingCount = computed(() => (copyData.value?.pendingCount ?? 0) + (manualData.value?.pendingCount ?? 0))
-const settledTotals = computed(() => {
-  if (!copyData.value || !manualData.value) return null
-  const totals = new Map<string, CopyAmount>()
-  for (const row of [...copyData.value.totals, ...manualData.value.totals]) {
-    const total = totals.get(row.asset) ?? { asset: row.asset, realized: 0, fees: 0, net: 0 }
-    total.realized += row.realized
-    total.fees += row.fees
-    total.net += row.net
-    totals.set(row.asset, total)
+const accountPositions = computed(() => valuation.value?.accountPositions)
+const openPositions = computed(() => (accountPositions.value?.rows ?? []).map(position => ({
+  ...position,
+  pnl: Number(position.unrealizedPnl),
+  direction: isLongPosition(position) ? '多' : '空',
+})).sort((left, right) => left.marginAsset.localeCompare(right.marginAsset) || left.pnl - right.pnl))
+const floatingTotals = computed(() => {
+  const totals = new Map<string, number>()
+  for (const position of openPositions.value) {
+    totals.set(position.marginAsset, (totals.get(position.marginAsset) ?? 0) + position.pnl)
   }
-  return [...totals.values()]
+  return [...totals]
 })
+const pnlTone = (value: number) => value > 0 ? 'gain' : value < 0 ? 'loss' : ''
+const ledger = computed(() => source.value === 'copy' ? copy : manual)
 const rows = computed(() => {
   if (source.value === 'manual') return manual.rows.value.map(row => ({
     ...row, label: row.market === 'spot' ? '手动现货' : '手动合约', portfolio: '',
@@ -62,7 +71,7 @@ const rows = computed(() => {
     status: '',
   }))
 })
-const loading = computed(() => copy.loading.value || manual.loading.value)
+const loading = computed(() => copy.loading.value || manual.loading.value || valuationLoading.value)
 const errors = computed(() => [
   { name: '跟单账本', ledger: copy }, { name: '手动订单账本', ledger: manual },
 ].filter(item => item.ledger.error.value).map(({ name, ledger }) => name + ' · ' + ledger.error.value
@@ -71,62 +80,79 @@ const errors = computed(() => [
 
 <template>
   <header class="page-heading">
-    <div><h1>盈亏情况</h1><p>查看跟单、手动合约和历史现货的成交、手续费与持仓估值。</p></div>
+    <div><h1>盈亏情况</h1><p v-if="session">{{ session.name }} <span class="env live">实盘</span></p></div>
     <button v-if="session" class="btn" :disabled="loading" @click="revision++"><Refresh />{{ loading ? '读取中' : '刷新盈亏' }}</button>
   </header>
   <section v-if="!session" class="panel empty-state">
     <span class="empty-icon"><Lock /></span><strong>本地账户就绪后将显示平台盈亏</strong>
   </section>
   <template v-else>
-    <div class="pnl-account"><strong>{{ session.name }}</strong>
-      <span class="env live">实盘</span>
-    </div>
+    <nav class="trade-tabs pnl-views" aria-label="盈亏页面视图">
+      <button v-for="(label, key) in views" :key="key" type="button"
+        :aria-pressed="view === key" @click="view = key">{{ label }}</button>
+    </nav>
+    <PnlReview v-show="view === 'review'" :token="token" :revision="revision" />
     <p v-for="message in errors" :key="message" class="notice error" role="alert">{{ message }}</p>
-    <div class="pnl-overview">
-      <section class="panel">
-        <div class="ledger-heading"><h2>平台已实现盈亏</h2></div>
-        <div v-if="settledTotals?.length" class="table-scroll">
-          <table class="pnl-totals"><thead><tr><th>币种</th><th v-for="item in columns" :key="item.key" class="numeric">{{ item.label }}</th></tr></thead>
-            <tbody><tr v-for="item in settledTotals" :key="item.asset">
-              <th scope="row">{{ item.asset }}</th><td class="numeric">{{ formatAmount(item.realized, true) }}</td>
-              <td class="numeric">{{ formatFee(item.fees) }}</td>
-              <td class="numeric pnl-cell" :class="{gain: item.net > 0, loss: item.net < 0}">{{ formatAmount(item.net, true) }}</td>
-            </tr></tbody>
-          </table>
+    <template v-if="view === 'positions'">
+      <section class="panel pnl-section">
+        <div class="ledger-heading">
+          <h2>当前合约持仓</h2><span v-if="accountPositions?.state === 'ready'" class="count">{{ openPositions.length }} 个仓位</span>
         </div>
-        <p v-else class="pnl-note">{{ settledTotals ? '暂无已结算的平台成交。' : loading ? '正在读取平台账本…' : '平台账本尚未完整返回，暂时无法合计。' }}</p>
-        <p class="pnl-note">按币种汇总已核实的平台成交，净额已扣除手续费。资金费可在币安资金流水核对。<span v-if="pendingCount">还有 {{ pendingCount }} 笔订单待结算。</span></p>
-      </section>
-      <section class="panel">
-        <div class="ledger-heading"><h2>合约持仓未实现盈亏</h2></div>
-        <dl class="position-marks">
-          <div><dt>跟单份额估值</dt><dd>{{ !copyData ? '暂未读取' : !copyData.openCount ? '暂无持仓' : copyData.unrealized == null ? '等待估值' : formatAmount(copyData.unrealized, true) + ' USDT' }}</dd></div>
-          <div v-for="row in valuation?.manualPositions" :key="row.symbol + row.positionSide">
-            <dt>手动 · {{ row.symbol }} {{ row.positionSide === 'BOTH' ? '' : row.positionSide === 'LONG' ? '多' : '空' }}</dt>
-            <dd>{{ row.unrealized == null ? '待核实' : formatAmount(row.unrealized, true) + ' USDT' }}</dd>
+        <template v-if="accountPositions?.state === 'ready'">
+          <template v-if="openPositions.length">
+            <dl class="floating-totals" aria-label="账户浮动盈亏合计">
+              <div v-for="[asset, pnl] in floatingTotals" :key="asset">
+                <dt>{{ asset }} 浮动盈亏合计</dt>
+                <dd :class="pnlTone(pnl)">{{ formatPnlAmount(pnl, true) }} <small>{{ asset }}</small></dd>
+              </div>
+            </dl>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="币安当前合约持仓">
+              <table class="valuation-table">
+                <thead><tr><th scope="col">交易对</th><th scope="col">方向</th><th scope="col" class="numeric">数量</th>
+                  <th scope="col" class="numeric">开仓均价</th><th scope="col" class="numeric">标记价</th>
+                  <th scope="col" class="numeric">浮动盈亏</th></tr></thead>
+                <tbody><tr v-for="position in openPositions" :key="position.symbol + ':' + position.positionSide">
+                  <td><strong>{{ position.symbol }}</strong></td><td>{{ position.direction }}</td>
+                  <td class="numeric">{{ formatNumber(Math.abs(Number(position.quantity))) }}</td>
+                  <td class="numeric">{{ formatPnlPrice(position.entryPrice) }}</td>
+                  <td class="numeric">{{ formatPnlPrice(position.markPrice) }}</td>
+                  <td class="numeric pnl-cell" :class="pnlTone(position.pnl)">{{ formatPnlAmount(position.pnl, true) }} <small>{{ position.marginAsset }}</small></td>
+                </tr></tbody>
+              </table>
+            </div>
+          </template>
+          <p v-else class="pnl-note">币安账户当前无合约持仓。</p>
+          <div v-if="accountPositions.asOf != null" class="ledger-footer">
+            <span>币安账户数据</span><time>{{ formatTradeTime(accountPositions.asOf) }} UTC+8</time>
           </div>
-          <div v-if="!valuation?.manualPositions.length"><dt>平台手动</dt><dd>{{ !valuation || valuation.valuationError ? '暂未取得估值' : '暂无可归属持仓' }}</dd></div>
-        </dl>
-        <p class="pnl-note">手动和跟单同向合仓时，跟单浮盈和止损按跟单成交均价估算。已实现盈亏取币安按合仓均价结算的成交回执。</p>
-        <p v-if="copyData?.openCount && copyData.unrealizedAt" class="pnl-note">跟单估值 {{ formatTradeTime(copyData.unrealizedAt) }} UTC+8</p>
-        <p v-if="valuation?.manualPositions.length && valuation.valuationTime" class="pnl-note">手动估值 {{ formatTradeTime(valuation.valuationTime) }} UTC+8</p>
+        </template>
+        <p v-else class="pnl-note" role="status">{{ valuationLoading ? '正在读取币安合约持仓…'
+          : accountPositions?.state === 'unconfigured' ? '当前账户未配置币安合约访问。'
+          : valuationError || '暂时无法读取币安合约持仓。' }}</p>
       </section>
-    </div>
-    <p v-if="valuationError || valuation?.valuationError" class="notice warning" role="status">{{ valuationError || valuation?.valuationError }}</p>
-    <section class="panel pnl-section">
+      <section v-if="copyData?.openCount" class="panel pnl-section">
+        <div class="ledger-heading"><h2>跟单份额估算</h2>
+          <strong>{{ copyData.unrealized == null ? '等待估值' : formatPnlAmount(copyData.unrealized, true) + ' USDT' }}</strong>
+        </div>
+        <p class="pnl-note">按跟单成交均价估算，单独列示。<span v-if="copyData.unrealizedAt">更新于 {{ formatTradeTime(copyData.unrealizedAt) }} UTC+8</span></p>
+      </section>
+      <section class="panel pnl-section">
       <div class="ledger-heading"><h2>历史现货买入估值</h2></div>
+      <p v-if="valuation?.valuationError" class="notice warning spot-notice" role="status">{{ valuation.valuationError }}</p>
       <p v-if="valuation?.spot.length" class="pnl-note">按平台买入成本、净数量和当前价格估算。跨交易对买卖或充提可能改变实际持有批次。这里的估值单独展示。</p>
       <div v-if="valuation?.spot.length" class="table-scroll"><table>
         <thead><tr><th>交易对</th><th class="numeric">买入数量</th><th class="numeric">成本（USDT）</th><th class="numeric">估计市值（USDT）</th><th class="numeric">未实现盈亏（USDT）</th></tr></thead>
         <tbody><tr v-for="row in valuation.spot" :key="row.symbol"><td>{{ row.symbol }}</td>
-          <td class="numeric">{{ formatNumber(row.quantity) }}</td><td class="numeric">{{ formatAmount(row.cost) }}</td>
-          <td class="numeric">{{ formatAmount(row.value) }}</td><td class="numeric">{{ row.unrealized == null ? '待估值' : formatAmount(row.unrealized, true) }}</td>
+          <td class="numeric">{{ formatNumber(row.quantity) }}</td><td class="numeric">{{ formatPnlAmount(row.cost) }}</td>
+          <td class="numeric">{{ formatPnlAmount(row.value) }}</td><td class="numeric">{{ row.unrealized == null ? '待估值' : formatPnlAmount(row.unrealized, true) }}</td>
         </tr></tbody>
       </table></div>
       <p v-else class="pnl-note">{{ valuation ? '暂无历史现货买入记录。' : '现货估值暂未返回。' }}</p>
-    </section>
-    <section class="panel pnl-section" :aria-busy="ledger.loading.value">
+      </section>
+    </template>
+    <section v-if="view === 'orders'" class="panel pnl-section" :aria-busy="ledger.loading.value">
       <div class="ledger-heading"><h2>平台成交记录</h2><span v-if="ledger.snapshot.value" class="count">{{ ledger.snapshot.value.data.total }} 笔</span></div>
+      <p class="pnl-note">按订单查看完整历史。</p>
       <nav class="trade-tabs record-tabs" aria-label="平台成交来源">
         <button type="button" :aria-pressed="source === 'copy'" @click="source = 'copy'">合约跟单</button>
         <button type="button" :aria-pressed="source === 'manual'" @click="source = 'manual'">手动合约与现货</button>
@@ -141,10 +167,10 @@ const errors = computed(() => [
             <td :title="'客户订单号 ' + row.clientOrderId"><strong>{{ row.symbol }}</strong><small class="pnl-order-id">{{ row.orderId || row.clientOrderId }}</small></td>
             <td>{{ row.label }}<small v-if="row.portfolio" class="pnl-order-id">{{ row.portfolio }}</small></td>
             <td>{{ row.action }}<small v-if="row.status" class="pnl-order-id">{{ row.status }}</small></td>
-            <td class="numeric">{{ formatNumber(row.quantity) }}</td><td class="numeric">{{ formatNumber(row.price) }}</td>
+            <td class="numeric">{{ formatNumber(row.quantity) }}</td><td class="numeric">{{ formatPnlPrice(row.price) }}</td>
             <td v-if="!row.settled && !row.amounts.length" colspan="3" class="numeric">待结算</td>
             <template v-else><td v-for="col in columns" :key="col.key" class="numeric">
-              <div v-for="amount in row.amounts" :key="amount.asset">{{ col.key === 'fees' ? formatFee(amount.fees) : formatAmount(amount[col.key], true) }} <small>{{ amount.asset }}</small></div>
+              <div v-for="amount in row.amounts" :key="amount.asset">{{ formatPnlAmount(amount[col.key], col.key !== 'fees') }} <small>{{ amount.asset }}</small></div>
               <span v-if="!row.amounts.length">—</span>
             </td></template>
           </tr></tbody>
@@ -152,22 +178,25 @@ const errors = computed(() => [
       </ScrollingTable>
       <p v-else class="pnl-note">{{ ledger.loading.value ? '正在读取成交记录…' : ledger.snapshot.value ? '暂无此来源的平台记录。' : '平台记录暂未返回。' }}</p>
     </section>
-    <ExchangeActivity :token="token" :revision="revision" />
   </template>
 </template>
 
 <style scoped>
-.pnl-account { display: flex; align-items: center; gap: 8px; font-size: 14px; margin-bottom: 14px; }
-.pnl-overview { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 16px; margin-bottom: 18px; }
+.page-heading p { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.pnl-views { display: flex; width: fit-content; max-width: 100%; flex-wrap: wrap; }
 .pnl-section { margin-top: 18px; overflow: hidden; }
 .pnl-note { margin: 0 20px 15px; color: var(--muted); line-height: 1.6; font-size: 13px; }
-.pnl-totals { min-width: 320px; margin-bottom: 12px; }
-.position-marks { margin: 0 20px 12px; }
-.position-marks div { display: flex; justify-content: space-between; gap: 8px; padding: 6px 0; font-size: 13px; }
-.position-marks dd { font-weight: 630; }
+.floating-totals { display: flex; flex-wrap: wrap; gap: 10px 26px; margin: 0 20px 16px; }
+.floating-totals dt { color: var(--muted); font-size: 12px; }
+.floating-totals dd { margin-top: 4px; font-size: 23px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.floating-totals small { color: var(--muted); font-size: 12px; }
+.valuation-table { min-width: 600px; }
+.spot-notice { margin: 0 20px 12px; }
 .record-tabs { margin: 0 20px 12px; }
 .pnl-order-id { display: block; font-size: 11px; color: var(--muted); }
 .pnl-trades { min-width: 880px; }
 .pnl-trades td { vertical-align: top; }
-@media (max-width: 740px) { .pnl-overview { grid-template-columns: 1fr; gap: 12px; } }
+@media (max-width: 570px) {
+  .pnl-views button { padding-inline: 8px; font-size: 13px; }
+}
 </style>

@@ -1,8 +1,14 @@
 import type { CopyLeverageOverrides } from '../shared/leverage.js'
+import type { FundingProfiles } from '../shared/funding-expectation.js'
 import type { LateEntryConfig } from '../shared/copy-entry.js'
+import type { LeadSource } from '../shared/lead-portfolios.js'
+import type { LiveCommand, LivePreview, LiveReport, OccupiedContract } from './funding-live'
+import type { FundingPnlPage, SettlementBook } from './funding-pnl'
+import type { EntryWindow, ReviewReport } from './funding-review'
 
 export const tradingEnvironment = 'live'
 export type Environment = typeof tradingEnvironment
+export const isUsdtFuturesSymbol = (value: string) => /^[\p{Lu}\p{Lo}\p{Nd}]{1,28}USDT$/u.test(value)
 export type FuturesPositionMode = 'oneWay' | 'hedge'
 type Market = 'spot' | 'futures'
 type PositionSide = 'BOTH' | 'LONG' | 'SHORT'
@@ -82,11 +88,33 @@ export interface PlatformPnlPage {
   totals: CopyAmount[]
 }
 
+export type PnlReviewRange = '7d' | '30d' | 'all'
+export type PnlReviewSource = 'copy' | 'manual' | 'spot'
+type ReviewAmount = CopyAmount & { source: PnlReviewSource }
+
+export interface PnlReview {
+  range: PnlReviewRange
+  from: number | null
+  through: number
+  pendingCount: number
+  totals: (ReviewAmount & { orders: number })[]
+  series: (ReviewAmount & { day: string })[]
+  symbols: (ReviewAmount & { symbol: string; orders: number })[]
+}
+
 export interface PlatformValuation {
   spot: { symbol: string; quantity: number; cost: number; value: number | null; unrealized: number | null }[]
   manualPositions: { symbol: string; positionSide: PositionSide; unrealized: number | null }[]
   valuationTime: number | null
   valuationError: string
+}
+
+export interface AccountValuation extends Omit<PlatformValuation, 'manualPositions'> {
+  accountPositions: {
+    state: 'ready' | 'unconfigured' | 'unavailable'
+    rows: Position[]
+    asOf: number | null
+  }
 }
 
 type CopyCommand =
@@ -115,6 +143,23 @@ export interface Position {
   positionInitialMargin?: string
   marginAsset: string
   updateTime: number
+}
+
+export interface PositionComparisonRow {
+  id: string
+  portfolioId: string
+  source: LeadSource
+  symbol: string
+  side: 'LONG' | 'SHORT' | null
+  entryPrice: number | null
+  priceAsset: string
+  pnl: number | null
+  pnlAsset: string
+}
+
+export interface PositionComparison {
+  rows: PositionComparisonRow[]
+  unavailableCount: number
 }
 
 export interface PositionFunding {
@@ -187,6 +232,7 @@ export interface OrderInput extends OrderIntent {
   type: OrderType
   quantity: string
   price?: string
+  postOnly?: boolean
   reduceOnly?: boolean
   leverage?: number
 }
@@ -197,6 +243,8 @@ export interface ClosePositionInput extends OrderIntent {
   expectedQuantity: string
   expectedUpdateTime: number
   quantity: string
+  postOnly?: true
+  price?: string
 }
 
 export interface ClosePositionRules {
@@ -206,6 +254,7 @@ export interface ClosePositionRules {
   stepSize: string
   minQty: string
   maxQty: string | null
+  price?: string
 }
 
 export interface SpotBuyInput extends OrderIntent {
@@ -254,7 +303,7 @@ function environmentChanged() {
   return new FuturesError('ENVIRONMENT_CHANGED', 409, '请求与实盘环境不一致，请重新确认。')
 }
 
-async function request<T>(path: string, token?: string, signal?: AbortSignal, body?: OrderIntent | CopyCommand,
+async function request<T>(path: string, token?: string, signal?: AbortSignal, body?: OrderIntent | CopyCommand | LiveCommand,
   environment = tradingEnvironment, timeoutMs?: number): Promise<T> {
   if (environment !== tradingEnvironment || (body && body.environment !== tradingEnvironment)) throw environmentChanged()
   const headers = new Headers({ Accept: 'application/json', 'X-Trading-Environment': environment })
@@ -274,6 +323,7 @@ async function request<T>(path: string, token?: string, signal?: AbortSignal, bo
   } catch (cause) {
     if (order) throw uncertainOrder()
     if (signal?.aborted) throw cause
+    if (path === 'futures/funding-arbitrage' && body) throw new FuturesError('LIVE_UNKNOWN', 0, '未收到操作回执，请先核对实盘记录，不要重复确认。')
     if (body) throw new FuturesError('COPY_UNKNOWN', 0, '未收到跟单操作回执，请刷新并核对服务端状态。')
     throw new FuturesError('UNAVAILABLE', 0, '暂时无法读取交易接口，请稍后刷新。')
   }
@@ -292,6 +342,39 @@ async function request<T>(path: string, token?: string, signal?: AbortSignal, bo
 }
 
 export const createClientOrderId = () => crypto.randomUUID()
+
+export const fundingLiveRequest = (token: string, signal: AbortSignal, command?: LiveCommand) =>
+  request<LiveReport | LivePreview>('futures/funding-arbitrage', token, signal, command)
+
+export const getFundingOccupancy = (token: string, signal: AbortSignal) =>
+  request<{ checkedAt: number; symbols: OccupiedContract[] }>('futures/funding-arbitrage?occupied=1', token, signal)
+
+export interface FundingProfitLimit {
+  symbol: string
+  step: string
+  minNotional: string
+  lots: { min: string; max: string }[]
+  brackets: SymbolLeverage['brackets']
+}
+export const getFundingProfitLimits = (token: string, signal: AbortSignal) =>
+  request<{ checkedAt: number; limits: FundingProfitLimit[]; held: string[]; profiles: FundingProfiles }>(
+    'futures/funding-arbitrage?profitLimits=1', token, signal)
+
+export const requestLivePnl = (token: string, signal: AbortSignal, query: string) =>
+  request<FundingPnlPage>('futures/funding-arbitrage?' + query, token, signal)
+
+export function requestFundingReview(token: string, signal: AbortSignal, series?: string, symbol?: string) {
+  const query = new URLSearchParams({ review: '1' })
+  if (series) query.set('series', series)
+  if (symbol) query.set('symbol', symbol)
+  return request<ReviewReport>('futures/funding-arbitrage?' + query, token, signal)
+}
+
+export const requestEntryWindow = (token: string, signal: AbortSignal, id: string) =>
+  request<EntryWindow>('futures/funding-arbitrage?entryWindow=' + encodeURIComponent(id), token, signal)
+
+export const requestExitWindow = (token: string, signal: AbortSignal, id: string) =>
+  request<SettlementBook[]>('futures/funding-arbitrage?exitWindow=' + encodeURIComponent(id), token, signal)
 
 export const getSession = (token: string, signal?: AbortSignal) =>
   request<FuturesSession>('futures/session', token, signal)
@@ -339,14 +422,96 @@ export const getCopyPnl = (token: string, page: number, signal?: AbortSignal) =>
 export const getPlatformPnl = (token: string, page: number, signal?: AbortSignal) =>
   request<PlatformPnlPage>('platform/pnl?' + new URLSearchParams({ page: String(page) }), token, signal)
 
+export async function getPnlReview(token: string, range: PnlReviewRange, signal: AbortSignal) {
+  const { review } = await request<{ review?: PnlReview }>(
+    'platform/pnl?' + new URLSearchParams({ range }), token, signal)
+  if (review?.range !== range || !Number.isFinite(review.through) ||
+    !Array.isArray(review.totals) || !Array.isArray(review.series) || !Array.isArray(review.symbols)) {
+    throw Error('盈亏复盘数据暂不可用。')
+  }
+  return review
+}
+
 export const getPlatformValuation = (token: string, signal?: AbortSignal) =>
   request<PlatformValuation>('platform/valuation', token, signal)
+
+export const getAccountValuation = (token: string, signal?: AbortSignal) =>
+  request<AccountValuation>('platform/valuation?view=account', token, signal)
 
 export const updateCopyStatus = (token: string, command: CopyCommand, signal?: AbortSignal) =>
   request<CopyStatus>('futures/copy', token, signal, command)
 
 export const getAccount = (token: string, signal?: AbortSignal) =>
   request<FuturesAccount>('futures/account', token, signal)
+
+interface LatencyStats {
+  count: number
+  within: number
+  p50: number | null
+  p95: number | null
+  max: number | null
+}
+
+export interface FundingLatencyReport {
+  timing: import('./funding-timing').FundingTiming
+  measurementStart?: number
+  state: 'connecting' | 'live' | 'reconnecting' | 'disconnected'
+  startedAt?: number
+  targetMs: number
+  clock: { at: number; offsetMs: number; rttMs: number } | null
+  scheduled: LatencyStats
+  booked: LatencyStats
+  missing: number
+  borderline: number
+  clearWithin: number
+  unmeasured: number
+  storageError: boolean
+  verifyError: boolean
+  lastChecked: number | null
+  rows: {
+    symbol: string
+    scheduledAt: number | null
+    transactionAt: number
+    incomeAt: number | null
+    eventAt: number | null
+    receivedAt: number | null
+    arrival: number | null
+    rttMs: number | null
+    offsetMs: number | null
+    fromSchedule: number | null
+    fromTransaction: number | null
+    fromEvent: number | null
+    nearTarget: boolean
+  }[]
+}
+
+export const getFundingLatency = (token: string, signal?: AbortSignal) =>
+  request<FundingLatencyReport>('futures/funding-latency', token, signal)
+
+export interface FundingSettlementReport {
+  period: number
+  now: number
+  checkedPeriod: number | null
+  historyError: boolean
+  storageError: boolean
+  rows: {
+    symbol: string
+    scheduledAt: number
+    pollSentAt: number | null
+    pollReceivedAt: number | null
+    previousMissAt: number | null
+    firstSeenMs: number | null
+    fundingAt: number | null
+    fundingRate: string | null
+  }[]
+}
+
+export const getFundingSettlements = (symbol: string, signal?: AbortSignal) =>
+  request<FundingSettlementReport>('monitor/funding-settlements' + (symbol ? '?symbol=' + encodeURIComponent(symbol) : ''),
+    undefined, signal)
+
+export const getPositionComparison = (token: string, symbol: string, signal?: AbortSignal) =>
+  request<PositionComparison>('monitor/position-comparison?' + new URLSearchParams({ symbol }), token, signal)
 
 export async function getFuturesPositionMode(token: string, environment: Environment, signal?: AbortSignal): Promise<FuturesPositionMode> {
   const result = await request<{ environment: Environment; mode: FuturesPositionMode }>(
@@ -366,9 +531,11 @@ export interface ManualOrderSize {
   quantity: string
   margin: string
   equity: number | null
+  price?: string
 }
 export const getManualOrderSize = (token: string, input: {
-  symbol: string; environment: Environment; mode: ManualSizingMode; amount: string; price: string; leverage: string; type: OrderType
+  symbol: string; environment: Environment; mode: ManualSizingMode; amount: string; leverage: string; type: OrderType
+  price?: string; postOnly?: 'true'
   side?: Side; positionSide?: PositionSide
 }, signal?: AbortSignal) => request<ManualOrderSize>('futures/order-size?' + new URLSearchParams(input), token, signal)
 
@@ -409,19 +576,26 @@ export const getSpotQuote = (symbol: string, signal?: AbortSignal, environment?:
 export const submitOrder = (token: string, input: OrderInput, signal?: AbortSignal) =>
   request<OrderResult>('futures/orders', token, signal, input)
 
-export async function getClosePositionRules(token: string, symbol: string, environment: Environment, signal?: AbortSignal) {
-  const rules = await request<ClosePositionRules>('futures/close-position?' + new URLSearchParams({ symbol }),
+export async function getClosePositionRules(token: string, symbol: string, environment: Environment, signal?: AbortSignal,
+  makerSide?: Side) {
+  const query = new URLSearchParams({ symbol })
+  if (makerSide) query.set('makerSide', makerSide)
+  const rules = await request<ClosePositionRules>('futures/close-position?' + query,
     token, signal, undefined, environment)
   if (rules?.environment !== environment) throw environmentChanged()
   const decimal = (value: unknown) => typeof value === 'string' && /^\d{1,20}(?:\.\d{1,18})?$/.test(value)
   if (rules.symbol !== symbol || typeof rules.baseAsset !== 'string' || !rules.baseAsset.trim() ||
     !decimal(rules.stepSize) || !/[1-9]/.test(rules.stepSize) || !decimal(rules.minQty) ||
-    !(rules.maxQty === null || decimal(rules.maxQty))) throw Error('无法核实此合约的平仓数量规则。')
+    !(rules.maxQty === null || decimal(rules.maxQty)) ||
+    (makerSide && (!decimal(rules.price) || !Number(rules.price)))) throw Error('无法核实此合约的平仓数量规则或挂单价格。')
   return rules
 }
 
 export const closePosition = (token: string, input: ClosePositionInput) =>
   request<OrderResult>('futures/close-position', token, undefined, input)
+
+export const cancelLimitOrder = (token: string, input: OrderIntent) =>
+  request<OrderResult>('futures/cancel-order', token, undefined, input)
 
 export const buySpot = (token: string, input: SpotBuyInput, signal?: AbortSignal) =>
   request<OrderResult>('spot/orders', token, signal, input)

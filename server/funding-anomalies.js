@@ -5,8 +5,6 @@ export const defaultFundingRules = Object.freeze({
 const windowMs = 300_000
 const sampleMs = 5_000
 const holdMs = 15_000
-const maxGapMs = 2_500
-const freshMs = 5_000
 const units = 100_000_000
 
 export function fundingRules(input) {
@@ -31,7 +29,10 @@ function alert(quote, kind, intervalHours, detectedAt, baselineRate = null, prev
   }
 }
 
-export function createFundingAnomalyDetector(publish) {
+export function createFundingAnomalyDetector(publish, platform = 'binance') {
+  // A hold must be confirmed by a second exchange observation, not a timer.
+  const maxGapMs = { binance: 2_500, okx: 110_000, hyperliquid: 12_000 }[platform]
+  const freshMs = platform === 'okx' ? 110_000 : 5_000
   const history = new Map()
   const confirmed = new Map()
   const transitions = new Map()
@@ -73,7 +74,9 @@ export function createFundingAnomalyDetector(publish) {
       confirmed.set(symbol, interval)
       history.delete(symbol)
       transitions.delete(symbol)
-      if (interval === 1 && (before === 4 || before === 8)) transitions.set(symbol, before)
+      if (interval === 1 && (before === 4 || before === 8 || (platform === 'okx' && before === 2))) {
+        transitions.set(symbol, before)
+      }
     }
     for (const symbol of transitions.keys()) {
       const quote = quotes.get(symbol)
@@ -93,12 +96,25 @@ export function createFundingAnomalyDetector(publish) {
       window = { nextFundingTime, interval, since: time, lastTime: 0, samples: [], pending: new Map(), sent: new Set() }
       history.set(symbol, window)
     }
-    if (time - window.lastTime > maxGapMs) window.pending.clear()
+    if (time - window.lastTime > maxGapMs) {
+      window.pending.clear()
+      if (platform !== 'binance') {
+        window.since = time
+        window.samples.length = 0
+      }
+    }
     window.lastTime = time
     const { samples, pending, sent } = window
     while (samples.length && samples[0].time < time - windowMs) samples.shift()
 
-    // Five-second samples cover the preceding five minutes. The hold uses WebSocket ticks.
+    // OKX publishes every 30–90s. Weight the last observed value by the time
+    // it covered, only once another real message confirms stream continuity.
+    const last = samples.at(-1)
+    if (last && platform !== 'binance') {
+      for (let at = (Math.floor(last.time / sampleMs) + 1) * sampleMs; at < Math.floor(time / sampleMs) * sampleMs; at += sampleMs) {
+        samples.push({ time: at, rate: last.rate })
+      }
+    }
     if (time - window.since >= windowMs && samples.length >= 48 && Math.abs(rate) >= Math.min(minimum, flip)) {
       const baseline = median(samples)
       const magnitude = Math.abs(rate)
@@ -125,5 +141,5 @@ export function createFundingAnomalyDetector(publish) {
     if (!lastSample || Math.floor(time / sampleMs) !== Math.floor(lastSample.time / sampleMs)) samples.push({ time, rate })
   }
 
-  return { configure, observeIntervals, observeQuote }
+  return { configure, observeIntervals, observeQuote, resetHistory: () => history.clear() }
 }

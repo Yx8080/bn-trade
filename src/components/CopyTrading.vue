@@ -264,7 +264,7 @@ async function submit(action: 'start' | 'pause') {
 </script>
 
 <template>
-  <div>
+  <div class="order-layout">
     <section v-if="session" class="copy-status" aria-label="执行状态">
       <div class="copy-state" :class="{ 'is-running': synchronized && status?.enabled }">
         <div class="copy-state-main">
@@ -347,8 +347,8 @@ async function submit(action: 'start' | 'pause') {
         <p v-else class="ticket-hint">暂无跟单持仓。</p>
       </div>
     </section>
-    <div v-if="!locked && (!session || status || statusError)" class="futures-form-panel">
-      <form aria-label="跟单设置" class="ticket-form" @submit.prevent="prepare">
+    <form v-if="!locked && (!session || status || statusError)" aria-label="跟单设置" class="ticket-form order-columns" @submit.prevent="prepare">
+      <div class="copy-selection order-aside">
         <fieldset class="copy-mode-group" :disabled="locked || busy" aria-label="跟单方式">
           <div class="copy-modes">
             <label class="copy-mode">
@@ -381,28 +381,34 @@ async function submit(action: 'start' | 'pause') {
             <small>已选 {{ draft.portfolioIds.length }} 个组合</small>
           </fieldset>
         </fieldset>
-        <OpeningBalance :funds="funds" @refresh="refreshFunds">
+      </div>
+      <div class="copy-parameters order-fields">
+        <div class="copy-amounts">
+          <div class="copy-budget">
+            <OpeningBalance :funds="funds" @refresh="refreshFunds">
+              <label class="field">
+                <span>{{ percentMode ? '每笔保证金占总权益（%）' : draft.sizingMode === 'margin' ? '每笔初始保证金（USDT）' : '每笔合约价值（USDT）' }}</span>
+                <input v-model.number="amountInput" type="number" step="0.00000001" min="0.00000001"
+                  :max="percentMode ? 100 : undefined" :disabled="locked || busy" :aria-describedby="session && funds.state === 'ready' && fundingIssue ? 'copy-funding-issue' : undefined"
+                  :placeholder="percentMode ? '输入总权益比例' : draft.sizingMode === 'margin' ? '输入每笔保证金' : '输入合约价值'" required />
+              </label>
+            </OpeningBalance>
+            <p v-if="session && funds.state === 'ready' && fundingIssue" id="copy-funding-issue" class="notice warning" role="status">{{ fundingIssue }}</p>
+            <p v-if="percentMode || estimate.margin != null || estimate.notional != null" class="margin-hint" aria-live="polite">
+              <span v-if="percentMode && equity">当前总权益 {{ formatNumber(equity.equity) }} USDT。</span>
+              <span v-if="estimate.margin != null && estimate.notional != null">初始保证金约 <strong>{{ formatNumber(estimate.margin) }} USDT</strong>，按设置倍数估算合约价值约 <strong>{{ formatNumber(estimate.notional) }} USDT</strong>，未计手续费。</span>
+              <span v-else-if="estimate.margin != null && draft.leverage === 'max'">预计初始保证金 <strong>{{ formatNumber(estimate.margin) }} USDT</strong>，合约价值按开仓时的最高可用杠杆计算。</span>
+              <span v-else-if="estimate.margin != null && typeof draft.leverage === 'object' && draft.leverage !== null">预计初始保证金 <strong>{{ formatNumber(estimate.margin) }} USDT</strong>，合约价值按匹配档位和可用杠杆计算。</span>
+              <span v-else-if="percentMode && !session">合约账户就绪后可预估每笔保证金与合约价值。</span>
+              <span v-else-if="draft.sizingMode === 'notional' && draft.leverage == null">原策略按每笔合约价值下单，实际初始保证金取决于交易对的杠杆倍数。</span>
+            </p>
+            <p v-if="percentMode && equityError" class="notice warning" role="status">{{ equityError }} <button type="button" class="text-button" @click="refreshEquity">重试</button></p>
+          </div>
           <label class="field">
-            <span>{{ percentMode ? '每笔保证金占总权益（%）' : draft.sizingMode === 'margin' ? '每笔初始保证金（USDT）' : '每笔合约价值（USDT）' }}</span>
-            <input v-model.number="amountInput" type="number" step="0.00000001" min="0.00000001"
-              :max="percentMode ? 100 : undefined" :disabled="locked || busy" :aria-describedby="session && funds.state === 'ready' && fundingIssue ? 'copy-funding-issue' : undefined"
-              :placeholder="percentMode ? '输入总权益比例' : draft.sizingMode === 'margin' ? '输入每笔保证金' : '输入合约价值'" required />
+            <span>单仓止损金额（USDT）</span>
+            <input v-model.number="draft.stopLoss" type="number" step="0.00000001" min="0.00000001" :disabled="locked || busy" required />
           </label>
-        </OpeningBalance>
-        <p v-if="session && funds.state === 'ready' && fundingIssue" id="copy-funding-issue" class="notice warning" role="status">{{ fundingIssue }}</p>
-        <p v-if="percentMode || estimate.margin != null || estimate.notional != null" class="margin-hint" aria-live="polite">
-          <span v-if="percentMode && equity">当前总权益 {{ formatNumber(equity.equity) }} USDT。</span>
-          <span v-if="estimate.margin != null && estimate.notional != null">初始保证金约 <strong>{{ formatNumber(estimate.margin) }} USDT</strong>，按设置倍数估算合约价值约 <strong>{{ formatNumber(estimate.notional) }} USDT</strong>，未计手续费。</span>
-          <span v-else-if="estimate.margin != null && draft.leverage === 'max'">预计初始保证金 <strong>{{ formatNumber(estimate.margin) }} USDT</strong>，合约价值按开仓时的最高可用杠杆计算。</span>
-          <span v-else-if="estimate.margin != null && typeof draft.leverage === 'object' && draft.leverage !== null">预计初始保证金 <strong>{{ formatNumber(estimate.margin) }} USDT</strong>，合约价值按匹配档位和可用杠杆计算。</span>
-          <span v-else-if="percentMode && !session">合约账户就绪后可预估每笔保证金与合约价值。</span>
-          <span v-else-if="draft.sizingMode === 'notional' && draft.leverage == null">原策略按每笔合约价值下单，实际初始保证金取决于交易对的杠杆倍数。</span>
-        </p>
-        <p v-if="percentMode && equityError" class="notice warning" role="status">{{ equityError }} <button type="button" class="text-button" @click="refreshEquity">重试</button></p>
-        <label class="field">
-          <span>单仓止损金额（USDT）</span>
-          <input v-model.number="draft.stopLoss" type="number" step="0.00000001" min="0.00000001" :disabled="locked || busy" required />
-        </label>
+        </div>
         <details ref="advancedSettings" class="copy-advanced" @invalid.capture="revealAdvanced">
           <summary>
             <strong>高级设置</strong>
@@ -471,8 +477,8 @@ async function submit(action: 'start' | 'pause') {
         <button type="submit" class="btn primary" :disabled="busy || !validMoney(draft.amount) || !draft.portfolioIds.length || !!fundingIssue || (!!session && !synchronized)">
           {{ busy ? '处理中…' : '预览跟单设置' }}
         </button>
-      </form>
-    </div>
+      </div>
+    </form>
     <WorkspaceDialog v-if="eventsOpen" title="执行记录" @close="eventsOpen = false">
       <ul v-if="status?.events.length" class="copy-events" tabindex="0" aria-label="跟单执行记录">
         <li v-for="(event, i) in status.events" :key="i">
@@ -609,7 +615,13 @@ async function submit(action: 'start' | 'pause') {
 .review-id { display: block; color: var(--muted); font-size: 11px; }
 .copy-fields { display: grid; gap: 13px; min-width: 0; border: 0; padding: 0; margin: 0; }
 .copy-fields .field small { color: var(--muted); font-size: 12px; line-height: 1.55; font-weight: 400; }
-.copy-status { display: grid; min-width: 0; gap: 12px; padding: 0 var(--order-gutter, 21px) 20px; }
+.copy-selection, .copy-parameters, .copy-budget, .copy-status { display: grid; gap: 12px; min-width: 0; }
+.copy-amounts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  align-items: start;
+  gap: 12px;
+}
 .copy-status > .notice { margin: 0; }
 .copy-state {
   display: flex;

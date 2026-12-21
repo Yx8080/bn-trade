@@ -1,4 +1,4 @@
-import { ApiError, binanceRequest, invalidData, isValidLeverage } from './trading.js'
+import { ApiError, binanceRequest, invalidData, isPositiveDecimal, isValidLeverage } from './trading.js'
 
 const marketInfo = new WeakMap()
 export const scale = 10n ** 18n
@@ -90,12 +90,21 @@ export async function symbolRules(env, base, symbol, type = 'MARKET') {
     ...(type === 'LIMIT' && { priceFilter: market.filters.find(filter => filter.filterType === 'PRICE_FILTER') }) }
 }
 
-export async function closeLotRules(env, base, symbol) {
+export async function makerPrice(env, base, symbol, side) {
+  const book = await binanceRequest(env, base, '/fapi/v1/ticker/bookTicker', { params: { symbol } })
+  if (book.symbol !== symbol || !isPositiveDecimal(book.bidPrice) || !isPositiveDecimal(book.askPrice)
+    || units(book.bidPrice) >= units(book.askPrice)) {
+    throw new ApiError(502, 'MAKER_PRICE_UNAVAILABLE', '暂时无法核实买一和卖一，请重新取价。')
+  }
+  return side === 'BUY' ? book.bidPrice : book.askPrice
+}
+
+export async function closeLotRules(env, base, symbol, type = 'MARKET') {
   const market = await getContract(env, base, symbol)
-  if (market?.status !== 'TRADING' || !market.orderTypes?.includes('MARKET'))
-    throw new ApiError(409, 'CLOSE_MARKET_UNAVAILABLE', '此合约当前无法市价平仓。')
+  if (market?.status !== 'TRADING' || !market.orderTypes?.includes(type))
+    throw new ApiError(409, 'CLOSE_MARKET_UNAVAILABLE', '此合约当前不支持所选的平仓方式。')
   if (typeof market.baseAsset !== 'string' || !market.baseAsset) throw invalidData()
-  const { step, lots } = lotRules(market, 'MARKET')
+  const { step, lots } = lotRules(market, type)
   let min = 0n
   let max = 0n
   for (const lot of lots) {

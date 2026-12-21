@@ -41,8 +41,11 @@ async function tick(state, exchange, save, now, readSignals) {
   if (state.retryAt > now) return
   state.retryAt = 0
   const wallStart = Date.now()
-  const currentTime = () => now + Math.max(0, Date.now() - wallStart)
+  const currentTime = exchange.now ?? (() => now + Math.max(0, Date.now() - wallStart))
   const lateEntry = state.config.lateEntry
+  const symbolAllowed = exchange.isCopySymbol ?? isUsdtSymbol
+  const venueName = exchange.venueName ?? '币安'
+  const currency = exchange.currency ?? 'USDT'
   const entryAge = lateEntry ? lateEntry.maxDelaySeconds * 1000 : freshnessMs
   const expiredOpening = '带单成交已超过 ' + entryAge / 1000 + ' 秒开仓时限。'
   const expired = time => currentTime() - time > entryAge
@@ -85,7 +88,7 @@ async function tick(state, exchange, save, now, readSignals) {
       const deadline = /^\d+$/.test(header) ? current + Number(header) * 1000 : Date.parse(header)
       state.retryAt = Number.isSafeInteger(deadline) && deadline > current ? deadline : current + 60_000
       for (const feed of Object.values(state.feeds)) feed.recovering = true
-      message += ' 币安限流，将在 ' + Math.ceil((state.retryAt - current) / 1000) + ' 秒后恢复巡检。'
+      message += ' ' + venueName + '限流，将在 ' + Math.ceil((state.retryAt - current) / 1000) + ' 秒后恢复巡检。'
     }
     problem(message)
   }
@@ -167,14 +170,15 @@ async function tick(state, exchange, save, now, readSignals) {
     const key = positionKey({ symbol, positionSide })
     const position = owned(symbol, positionSide)
     const shared = position?.shared ?? manualBase
-    const guard = shared || positionSide !== 'BOTH' || !position
+    const guard = exchange.guardEveryOrder || shared || positionSide !== 'BOTH' || !position
       ? { positionSide, ...(!position && !manualBase ? { flat: true } : { actual: account.get(key), lastOrderId: shared?.lastOrderId }) }
       : undefined
     const limitEntry = signal && lateEntry ? {
       leadPrice: signal.leadPrice, maxSlippagePercent: lateEntry.maxSlippagePercent, deadline: signal.time + entryAge,
     } : undefined
     const pending = {
-      kind, symbol, direction, positionSide, portfolioId, clientOrderId: randomUUID(), baseQuantity: position?.quantity ?? 0,
+      kind, symbol, direction, positionSide, portfolioId, clientOrderId: exchange.clientOrderId?.() ?? randomUUID(),
+      baseQuantity: position?.quantity ?? 0,
       baseEntryPrice: position?.entryPrice ?? 0, baseEntries: position?.entries ?? 0,
       signalTime: position?.signalTime ?? signal?.time, time: currentTime(),
       ...(limitEntry && { orderType: 'LIMIT', leadSignal: { portfolioId, time: signal.time, publishedAt: signal.publishedAt } }),
@@ -262,7 +266,7 @@ async function tick(state, exchange, save, now, readSignals) {
       position.exit = reason
       log(position.symbol + ' ' + reason + '，将仅减仓平掉跟单数量。')
     }
-    if (state.pending) problem('原订单尚待核实，已记录平仓请求。若需立即退出，请在币安核对并处理仓位。')
+    if (state.pending) problem('原订单尚待核实，已记录平仓请求。若需立即退出，请在' + venueName + '核对并处理仓位。')
   }
 
   function releasePosition(position) {
@@ -293,7 +297,7 @@ async function tick(state, exchange, save, now, readSignals) {
       continue
     }
     if (state.config.stopLoss > 0 && strategyPnl(position) <= -state.config.stopLoss) {
-      requestExit(position, now, '单仓浮亏已达 ' + state.config.stopLoss + ' USDT 止损线')
+      requestExit(position, now, '单仓浮亏已达 ' + state.config.stopLoss + ' ' + currency + ' 止损线')
       if (verifying && state.pending.kind === 'open') state.pending.exit = position.exit
     }
     if (position.exit) await exitIfPossible(position)
@@ -311,7 +315,7 @@ async function tick(state, exchange, save, now, readSignals) {
       if (pending?.kind === 'open') pending.historyGap = true
     }
     if (positions.some(p => p.historyGap) || pending?.historyGap) {
-      problem('组合 ' + portfolioId + ' 超出可核对的公开成交窗口，部分平仓信号可能缺失。请在币安核对现有仓位。')
+      problem('组合 ' + portfolioId + ' 超出可核对的公开成交窗口，部分平仓信号可能缺失。请在' + venueName + '核对现有仓位。')
     }
     const overlap = managing ? copySignalDisclosureWindow : copySignalOverlap
     const start = Math.max(feed.floor, feed.since - (feed.catchupSpan ? 0 : overlap), earliest)
@@ -354,7 +358,7 @@ async function tick(state, exchange, save, now, readSignals) {
         feed.recovering = accountFailed
       }
       return { feed, start: readStart, until, signals: signals
-        .filter(s => s.time >= readStart && s.time > feed.floor && s.time <= until && isUsdtSymbol(s.symbol))
+        .filter(s => s.time >= readStart && s.time > feed.floor && s.time <= until && symbolAllowed(s.symbol))
         .map(s => ({ ...s, portfolioId })) }
     } catch (error) {
       feed.recovering = true

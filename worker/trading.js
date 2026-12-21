@@ -178,7 +178,7 @@ export function orderResult(data, symbol, clientOrderId, submitted) {
 
 const exchangeTimeoutMs = 12_000
 
-export async function binanceRequest(env, base, path, { method = 'GET', params = {}, credentials, order = false } = {}) {
+export async function binanceRequest(env, base, path, { method = 'GET', params = {}, credentials, order = false, trace } = {}) {
   if (method === 'GET' && env.readBinanceWs) {
     const result = await env.readBinanceWs(base, path, params, credentials)
     if (result !== undefined) return result
@@ -186,10 +186,14 @@ export async function binanceRequest(env, base, path, { method = 'GET', params =
   const url = new URL(path, base)
   const fields = new URLSearchParams(params)
   const headers = new Headers({ Accept: 'application/json' })
+  const now = env.clocks?.binance.now ?? Date.now
   if (credentials) {
     fields.set('recvWindow', '5000')
-    fields.set('timestamp', String(Date.now()))
+    const timestamp = now()
+    fields.set('timestamp', String(timestamp))
+    if (trace) trace.signAt = timestamp
     fields.set('signature', await binanceSignature(fields, credentials.apiSecret))
+    if (trace) trace.signedAt = now()
     headers.set('X-MBX-APIKEY', credentials.apiKey)
   }
   if (method === 'GET') url.search = fields.toString()
@@ -198,12 +202,15 @@ export async function binanceRequest(env, base, path, { method = 'GET', params =
   let payload
   try {
     const fetchBinance = env.fetchBinance ?? fetch
+    if (trace) trace.dispatchedAt = now()
     response = await fetchBinance(url, {
       method, headers, body: method === 'GET' ? undefined : fields.toString(),
       signal: AbortSignal.timeout(exchangeTimeoutMs), redirect: 'manual', cache: 'no-store',
-    })
+    }, trace ? () => { trace.writtenAt = now() } : undefined)
+    if (trace) trace.headersAt = now()
     // Exchange identifiers can exceed Number.MAX_SAFE_INTEGER.
     const text = await response.text()
+    if (trace) trace.responseAt = now()
     try {
       payload = JSON.parse(text, (key, value, context) =>
         (key === 'orderId' || key === 'id' || key === 'uid' || key === 'tranId') && typeof value === 'number' ? context.source : value)
@@ -266,7 +273,7 @@ export async function setFuturesLeverage(env, base, user, symbol, leverage) {
   }
 }
 
-export async function submitFuturesOrder(env, base, user, params, leverage, preflight, { deadline, beforeSend } = {}) {
+export async function submitFuturesOrder(env, base, user, params, leverage, preflight, { deadline, beforeSend, orderWs, trace } = {}) {
   const identity = [getTradingEnvironment(env), user.id, params.symbol]
   const owner = params.newClientOrderId
   const key = JSON.stringify(identity)
@@ -276,7 +283,7 @@ export async function submitFuturesOrder(env, base, user, params, leverage, pref
     return error
   }
   function checkDeadline() {
-    if (deadline != null && Date.now() > deadline) {
+    if (deadline != null && (env.clocks?.binance.now() ?? Date.now()) > deadline) {
       const error = new ApiError(409, 'COPY_SIGNAL_EXPIRED', '带单成交已超过开仓时限。')
       error.definite = true
       throw error
@@ -311,12 +318,27 @@ export async function submitFuturesOrder(env, base, user, params, leverage, pref
     }
     checkDeadline()
     if (leverage !== undefined) await setFuturesLeverage(env, base, user, params.symbol, leverage)
-    checkDeadline()
-    // A suspended process must not send its order after another owner can
-    // acquire the symbol. Leave time for the entire exchange request.
-    if (Date.now() + exchangeTimeoutMs >= expiresAt) throw busy()
-    beforeSend?.()
-    return await binanceRequest(env, base, '/fapi/v1/order', { method: 'POST', params, credentials: user, order: true })
+    let attempted = false
+    function sending(channel) {
+      if (attempted) throw unknownOrder()
+      checkDeadline()
+      // Recheck the lease after asynchronous WS signing in case the process
+      // was suspended. Leave time for the entire exchange request.
+      if (Date.now() + exchangeTimeoutMs >= expiresAt) throw busy()
+      beforeSend?.(channel)
+      attempted = true
+    }
+    if (orderWs && base === 'https://fapi.binance.com') {
+      const placed = await orderWs.placeIfReady(params, user, () => sending('ws'), trace)
+      if (placed !== undefined) return placed
+    }
+    sending('rest')
+    return await binanceRequest(env, base, '/fapi/v1/order', { method: 'POST', params, credentials: user, order: true, trace })
+  } catch (error) {
+    if (params.timeInForce === 'GTX' && error instanceof ApiError && error.code === '-5022') {
+      throw new ApiError(409, error.code, '币安拒绝了这笔只做 Maker 的订单，请重新取价后确认。')
+    }
+    throw error
   } finally {
     sendingFuturesOrders.delete(key)
     try { store.releaseFuturesSymbol?.(...identity, owner) } catch { /* The lease expires independently of the order result. */ }

@@ -91,6 +91,52 @@ test('the default focuses on hourly contracts and the all-period thresholds are 
   assert.deepEqual(alerts.map(event => [event.kind, event.intervalHours, event.rate]), [['surge', 4, -0.0003]])
 })
 
+test('sparse WS observations confirm real changes independently for the same symbol and settlement', t => {
+  const db = createLocalOrderDb(':memory:')
+  const api = createFundingAnomalyApi(() => db.fundingAnomalies)
+  t.after(() => { api.close(); db.close() })
+  const push = (platform, second, rate, delivery = second) => {
+    const quote = { ...at(second, rate), intervalHours: 1 }
+    api.observeMarkets(platform, new Map([[symbol, quote]]), start + delivery * 1000)
+  }
+  for (let second = 0; second <= 300; second += 5) {
+    if (second % 60 === 0) push('okx', second, -0.0005)
+    push('hyperliquid', second, 0.0005)
+  }
+  for (let second = 305; second <= 320; second += 5) push('hyperliquid', second, 0.001)
+  push('okx', 360, -0.001)
+  push('okx', 360, -0.001, 388)
+  assert.deepEqual(db.fundingAnomalies.recent().map(e => e.platform), ['hyperliquid'])
+  push('okx', 420, -0.001)
+  push('okx', 480, -0.0015)
+  const [ok, hl] = db.fundingAnomalies.recent()
+  assert.deepEqual([ok.platform, ok.kind, ok.baselineRate, hl.platform, hl.baselineRate],
+    ['okx', 'surge', -0.0005, 'hyperliquid', 0.0005])
+  assert.equal(db.fundingAnomalies.record({ ...ok, platform: 'okx' }), false)
+  const { platform, ...legacy } = ok
+  assert.equal(db.fundingAnomalies.record(legacy), true)
+  assert.equal(db.fundingAnomalies.record({ ...legacy, platform: 'binance' }), false)
+  assert.deepEqual(db.fundingAnomalies.recent().map(e => e.platform), ['binance', 'okx', 'hyperliquid'])
+})
+
+test('an OKX stream gap or reconnect cannot complete a pending direction flip', () => {
+  const alerts = []
+  const detector = createFundingAnomalyDetector(event => alerts.push(event), 'okx')
+  const push = (sec, rate) => detector.observeQuote(at(sec, rate), 1, start + sec * 1000)
+  for (let t = 0; t <= 300; t += 60) push(t, 0.0007)
+  push(360, -0.0007)
+  push(480, -0.0007)
+  for (let t = 540; t <= 780; t += 60) push(t, -0.0007)
+  push(840, 0.0007)
+  detector.resetHistory()
+  push(900, 0.0007)
+  assert.deepEqual(alerts, [])
+  for (let t = 960; t <= 1200; t += 60) push(t, 0.0007)
+  push(1260, -0.0007)
+  push(1320, -0.0007)
+  assert.deepEqual(alerts.map(event => event.kind), ['flip'])
+})
+
 test('saved rules and per-kind settlement deduplication survive reopening the SQLite database', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'bn-trade-funding-alerts-'))
   const file = join(directory, 'orders.sqlite')

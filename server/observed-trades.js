@@ -67,7 +67,7 @@ function decodeCursor(value, portfolioId, startTime, endTime, latest, symbolKey)
   return { snapshot, time, revision }
 }
 
-export function createObservedTrades(db) {
+export function createObservedTrades(db, refreshPositionSnapshot, recordPaperCopy, readPaperCopyEvents) {
   const latest = db.prepare('SELECT coalesce(max(revision),0) AS snapshot FROM observed_trades')
   const find = db.prepare(`SELECT revision, updated_at AS time, payload FROM observed_trades
     WHERE portfolio_id=? AND trade_key=? AND superseded_at_revision IS NULL`)
@@ -81,8 +81,15 @@ export function createObservedTrades(db) {
   const order = ' ORDER BY updated_at DESC, revision DESC LIMIT :limit'
   const firstPage = db.prepare(fields + scope + order)
   const nextPage = db.prepare(fields + scope + ' AND (updated_at,revision)<(:time,:revision)' + order)
+
+  function capturePaperCopy(portfolioId, startTime, endTime) {
+    if (!recordPaperCopy || !readPaperCopyEvents) return
+    const events = readPaperCopyEvents(portfolioId, startTime, endTime)
+    if (events.length) recordPaperCopy(events)
+  }
+
   return {
-    record(portfolioId, { startTime, endTime, rows, observedAt = Date.now() }) {
+    record(portfolioId, { startTime, endTime, rows, observedAt = Date.now(), deferPaperCopy = false }) {
       if (!portfolioIdValid(portfolioId) || !validWindow(startTime, endTime) || !validTime(observedAt) || !Array.isArray(rows)) throw badQuery()
       const occurrences = new Map()
       const changed = new Map()
@@ -128,12 +135,26 @@ export function createObservedTrades(db) {
           if (prior) supersede.run(lastInsertRowid, prior.revision)
           changed.set(key, { ...data, observedId: key, observedAt })
         }
+        if (changed.size) refreshPositionSnapshot(portfolioId)
+        if (changed.size && !deferPaperCopy) capturePaperCopy(portfolioId, startTime, endTime)
         db.exec('COMMIT')
       } catch (error) {
         db.exec('ROLLBACK')
         throw error
       }
       return [...changed.values()]
+    },
+
+    recordPaperRange(portfolioId, startTime, endTime) {
+      if (!recordPaperCopy || !readPaperCopyEvents || startTime > endTime) return
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        capturePaperCopy(portfolioId, startTime, endTime)
+        db.exec('COMMIT')
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
     },
 
     page({ portfolioId, startTime, endTime, pageSize = 10, cursor, symbol = '' }) {

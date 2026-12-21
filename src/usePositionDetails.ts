@@ -30,6 +30,7 @@ export function usePositionDetails(account: () => FuturesAccount | undefined,
       if (!snapshot) return
       const updates = new Map(quotes.value)
       for (const row of snapshot.rows) {
+        if ((row.platform && row.platform !== 'binance') || !row.markPrice) continue
         const time = row.time ?? snapshot.updatedAt
         if (Number.isSafeInteger(time) && time >= (updates.get(row.symbol)?.time ?? 0)) {
           updates.set(row.symbol, { time, funding: { rate: String(row.rate), markPrice: row.markPrice,

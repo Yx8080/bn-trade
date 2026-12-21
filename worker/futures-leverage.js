@@ -38,13 +38,26 @@ export async function publicSymbolLeverage(env, base, symbol, environment) {
   return { symbol, environment, symbolMaxLeverage: firstTier.maxOpenPosLeverage }
 }
 
+export async function publicLeverageTiers(env, symbol) {
+  const brackets = await publicLeverageBrackets(env, symbol)
+  if (!Array.isArray(brackets) || !brackets.length) throw invalidData()
+  return parseLeverageTiers(brackets.map(row => ({
+    notionalFloor: row?.bracketNotionalFloor, notionalCap: row?.bracketNotionalCap, initialLeverage: row?.maxOpenPosLeverage,
+  })))
+}
+
 async function leverageTiers(env, base, user, symbol) {
   const response = await binanceRequest(env, base, '/fapi/v1/leverageBracket', { credentials: user, params: { symbol } })
   const account = (Array.isArray(response) ? response : [response]).find(row => row?.symbol === symbol)
   if (!Array.isArray(account?.brackets) || !account.brackets.length) throw invalidData()
   // This signed response already contains the account's bracket floors and
   // caps. notionalCoef describes their relationship to the default brackets.
-  const tiers = account.brackets.map(row => {
+  return parseLeverageTiers(account.brackets)
+}
+
+export function parseLeverageTiers(brackets) {
+  if (!Array.isArray(brackets) || !brackets.length) throw invalidData()
+  const tiers = brackets.map(row => {
     const floor = units(row.notionalFloor), cap = units(row.notionalCap)
     if (!isValidLeverage(row.initialLeverage) || cap <= floor) throw invalidData()
     return { floor, cap, leverage: row.initialLeverage }
@@ -95,7 +108,7 @@ export async function readCopyLeverageLimits(env, base, user, symbol) {
   }
 }
 
-export function maximumCopyLeverage({ tiers, exposure }, additionalNotionalAt, requested = tiers[0].leverage) {
+export function maximumLeverageForNotional({ tiers, exposure }, additionalNotionalAt, requested = tiers[0].leverage) {
   // Higher leverage cannot decrease order size or increase the next position's bracket limit.
   let allowed = 0
   let upper = Math.min(requested, tiers[0].leverage)
@@ -106,6 +119,11 @@ export function maximumCopyLeverage({ tiers, exposure }, additionalNotionalAt, r
     if (candidate <= maximum) allowed = candidate
     else upper = candidate - 1
   }
+  return allowed
+}
+
+export function maximumCopyLeverage(limits, additionalNotionalAt, requested) {
+  const allowed = maximumLeverageForNotional(limits, additionalNotionalAt, requested)
   if (!allowed) throw new ApiError(409, 'COPY_LEVERAGE_LIMIT', '已跳过开仓。预计总仓位价值超过该账户最高名义价值档位。')
   return allowed
 }
